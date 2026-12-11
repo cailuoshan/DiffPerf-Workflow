@@ -1,0 +1,31 @@
+{
+  "name": "diffperf_analyze",
+  "entry": "diffperf_analyze.py",
+  "description": "Run DiffPerf Stage 3A -> 3B -> 3C waterfall attribution for a target operator or kernel family.",
+  "args": {
+    "type": "object",
+    "required": ["run_id"],
+    "properties": {
+      "run_id": {
+        "type": "string",
+        "description": "Run ID under DiffPerf_Workflow/runs/ with completed Step 1 & Step 2."
+      },
+      "target": {
+        "type": "string",
+        "default": "auto",
+        "description": "Target kernel family, category, or node name; 'auto' picks recommended_top_family."
+      },
+      "max_stage": {
+        "type": "string",
+        "enum": ["A", "B", "C"],
+        "default": "C",
+        "description": "Highest attribution stage to run."
+      },
+      "stop_ratio": {
+        "type": "number",
+        "default": 1.2,
+        "description": "Stop waterfall early if residual ratio <= stop_ratio."
+      }
+    }
+  }
+}
