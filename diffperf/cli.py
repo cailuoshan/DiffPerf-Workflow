@@ -251,6 +251,8 @@ def cmd_iterate(args: argparse.Namespace) -> None:
         tag=args.tag,
         note=args.note,
         fulfill_probes=args.fulfill or [],
+        applied_changes=args.applied or [],
+        focus_targets=args.focus_target or [],
         sort_by=args.sort_by,
     )
     d = res["diff_from_prev"]
@@ -372,6 +374,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_iter.add_argument("--tag", default="")
     p_iter.add_argument("--note", default="")
     p_iter.add_argument("--fulfill", action="append", default=[], help="Probe ID(s) to auto-fulfill from new log.")
+    p_iter.add_argument("--applied", action="append", default=[], help="Prior recommendation(s) implemented in this iteration.")
+    p_iter.add_argument("--focus-target", action="append", default=[], help="Target category/family ID(s) to highlight in Optimization Impact table.")
     p_iter.add_argument("--sort-by", choices=["serial", "async"], default="serial")
     p_iter.set_defaults(func=cmd_iterate)
 

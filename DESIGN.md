@@ -136,7 +136,7 @@ $$\text{Total\_Gap} = \Delta C_{\text{model}} + \Delta C_{\text{sw}} + \Delta C_
   * **在指定 Run 上追加 Iteration（`diffperf iterate --run-id <id>`）**：
     1. `--kind probe`（插桩补采重跑）：自动解析新日志并核销 `--fulfill <probe_id>`，继承 S3A 结论直接续跑 S3B/S3C；
     2. `--kind model_cal`（S3A 建模校准重跑）：仅更新 `--oracle`，复用实测快照并校验新 Oracle 收敛度；
-    3. `--kind sw_opt / uarch_opt`（优化重跑）：继承未变更的 S3A 结论，仅重置受影响目标的 S3B/S3C，自动重排 Step 2 捕捉热点迁移并更新简洁总报告 `report.md`。
+    3. `--kind sw_opt / uarch_opt`（优化重跑）：通过 `--applied` 与 `--focus-target` 记录本轮具体落地了上一轮的哪些建议；`report.md` 会**先以表格报告 `0.1 Optimization Impact`（优化前后 E2E、目标算子及剩余算子的周期/加速比对比）**，再展开新一轮 S1–S4 数据与建议；同时继承未变更的 S3A 结论，仅重置受影响目标的 S3B/S3C，自动重排 Step 2 捕捉热点迁移。
   * **历史合并（`diffperf merge-iter`）**：可将两个已有 Run 合并为同一迭代目录。
 
 ---

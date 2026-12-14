@@ -41,8 +41,8 @@ Choose by user prompt:
 - **Start a New Run** (fresh `iter_001_baseline` under a new `--run-id <new_id>`):
   - `adapt-xsai-log` (or `adapt-csv`) -> `ingest` -> `rank` -> `3A -> 3B -> 3C` -> `report`.
 - **Add an Iteration to an Existing Run** (in-place `iter_002_<tag>` inside `runs/<existing_id>/`):
-  - `python3 -m diffperf iterate --run-id <existing_id> [--log <new.log> | --actual <json>] [--oracle <json>] --kind <probe|model_cal|sw_opt|uarch_opt> --tag <tag> --note "<summary>" [--fulfill <probe_id>]`.
-  - Automatically computes `diff_from_prev.json`, carries forward valid Stage 3A findings (unless `model_cal`), invalidates only shifted targets' Stage 3B/3C, auto-fulfills probes if specified, and refreshes `report.md`.
+  - `python3 -m diffperf iterate --run-id <existing_id> [--log <new.log> | --actual <json>] [--oracle <json>] --kind <probe|model_cal|sw_opt|uarch_opt> --tag <tag> --note "<summary>" [--applied "<prior recommendation implemented>"] [--focus-target <target_id>] [--fulfill <probe_id>]`.
+  - Automatically computes `diff_from_prev.json` (with `applied_changes`, `focus_targets`, and `category_diffs` + `family_diffs`), carries forward valid Stage 3A findings (unless `model_cal`), invalidates only shifted targets' Stage 3B/3C, auto-fulfills probes if specified, and refreshes `report.md` (**reporting `0.1 Optimization Impact` before the new round's S1–S4 data and recommendations**).
 - **Merge Two Existing Runs into One Iterative Run**:
   - `python3 -m diffperf merge-iter --base <run_v1> --curr <run_v2> --into <unified_id>`
 
@@ -61,7 +61,7 @@ When implementing or modifying any XSAI AME/matrix kernel (`xsai-env/software/ll
 
 - Every `Stage A/B/C` result JSON should include concise `findings` (`item`, `evidence`, `estimated_cycles`, `recommended_fix`), `next_action`, and optionally `conclusion_summary` / `gate_decision`.
 - `report.md` is deterministically rendered by `diffperf report` and kept **concise and scannable** across multi-iteration runs:
-  - Top-level `report.md` shows the 1-row-per-iteration Evolution Table, current S1 config/profile summary, Top-6 S2 ranking, compact S3A–S3C conclusion & findings tables, and **only `OPEN` probes**.
+  - Top-level `report.md` shows the 1-row-per-iteration Evolution Table, **Section `0.1 Optimization Impact`** (which prior recommendations were applied + Before/After table for E2E, target ops, and all other ops), current S1 config/profile summary, Top-6 S2 ranking, compact S3A–S3C conclusion & findings tables, and **only `OPEN` probes**.
   - Per-iteration full snapshots live in `iterations/<iter_id>/iter_report.md` and `stage_*.json`.
 
 ## Standard Commands

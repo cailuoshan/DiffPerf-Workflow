@@ -368,21 +368,76 @@ def generate_report_md(
                 f"{ora/1e6:.3f} | {top_str} | {_short_text(it.get('note', ''), 48)} | {arch_link} |"
             )
 
-        # Latest delta callout (top 3 movers)
+        # Latest Optimization Impact subsection (Before vs. After)
         curr_iter = case_meta.get("current_iter")
         diff_path = os.path.join(run_dir, "iterations", curr_iter, "diff_from_prev.json") if curr_iter else ""
         if diff_path and os.path.exists(diff_path):
             dprev = _load_json(diff_path)
-            movers = [
-                f"`{f['family']}` {f['delta_actual_cycles']/1e6:+.2f}M"
-                for f in dprev.get("family_diffs", [])[:3]
-                if abs(f.get("delta_actual_cycles", 0)) >= 100_000
-            ]
-            if movers:
+            lines.extend(
+                [
+                    "",
+                    f"### 0.1 Optimization Impact (`{dprev['base_run_id']}` → `{dprev['curr_run_id']}`)",
+                ]
+            )
+            applied = dprev.get("applied_changes") or []
+            if applied:
+                lines.append(f"- **Applied Recommendations**: {'; '.join(_short_text(a, 95) for a in applied)}")
+            lines.extend(
+                [
+                    "| Metric / Target | Prev (M) | Curr (M) | Delta (M) | Change | Speedup |",
+                    "| :--- | ---: | ---: | ---: | ---: | ---: |",
+                ]
+            )
+            b_e2e = dprev["e2e_actual_base_cycles"]
+            c_e2e = dprev["e2e_actual_curr_cycles"]
+            d_e2e = c_e2e - b_e2e
+            lines.append(
+                f"| **E2E Block Total** | {b_e2e/1e6:.3f} | {c_e2e/1e6:.3f} | {d_e2e/1e6:+.3f} | "
+                f"{(d_e2e/max(1,b_e2e))*100:+.1f}% | **{dprev['e2e_actual_speedup']:.3f}x** |"
+            )
+
+            # Build lookup for categories & families
+            cat_map = {c["category"]: c for c in dprev.get("category_diffs", [])}
+            fam_map = {f["family"]: f for f in dprev.get("family_diffs", [])}
+            focus = list(dprev.get("focus_targets") or [])
+            if not focus:
+                # Auto-pick top 3 non-trivial movers from categories (fallback to families)
+                src_list = dprev.get("category_diffs") or dprev.get("family_diffs") or []
+                key_name = "category" if dprev.get("category_diffs") else "family"
+                focus = [
+                    x[key_name]
+                    for x in src_list[:3]
+                    if abs(x.get("delta_actual_cycles", 0)) >= 200_000
+                ]
+
+            shown_cat_base = 0
+            shown_cat_curr = 0
+            all_shown_in_cats = bool(focus)
+            for tid in focus:
+                row = cat_map.get(tid) or fam_map.get(tid)
+                if not row:
+                    continue
+                if tid in cat_map:
+                    shown_cat_base += row["base_actual_cycles"]
+                    shown_cat_curr += row["curr_actual_cycles"]
+                else:
+                    all_shown_in_cats = False
+                ba = row["base_actual_cycles"]
+                ca = row["curr_actual_cycles"]
+                da = ca - ba
+                spd = f"{ba / max(1, ca):.3f}x" if ca > 0 and ba > 0 else "—"
+                pct = f"{(da / max(1, ba)) * 100:+.1f}%" if ba > 0 else "—"
                 lines.append(
-                    f"- **Latest Delta (`{dprev['base_run_id']}` → `{dprev['curr_run_id']}`)**: "
-                    f"E2E `{dprev['e2e_actual_speedup']:.2f}x` (`{-dprev['e2e_actual_saved_cycles']/1e6:+.3f} M`), "
-                    f"top movers: {', '.join(movers)}."
+                    f"| `{tid}` | {ba/1e6:.3f} | {ca/1e6:.3f} | {da/1e6:+.3f} | {pct} | {spd} |"
+                )
+
+            if all_shown_in_cats and shown_cat_base > 0:
+                ob = b_e2e - shown_cat_base
+                oc = c_e2e - shown_cat_curr
+                od = oc - ob
+                lines.append(
+                    f"| _All Other Ops_ | {ob/1e6:.3f} | {oc/1e6:.3f} | {od/1e6:+.3f} | "
+                    f"{(od/max(1,ob))*100:+.1f}% | {ob/max(1,oc):.3f}x |"
                 )
         lines.append("")
 
@@ -567,6 +622,8 @@ def diff_runs(base_run_dir: str, curr_run_dir: str) -> Dict[str, Any]:
 
     base_fams = {f["target_id"]: f for f in base_rank["family_rankings"]}
     curr_fams = {f["target_id"]: f for f in curr_rank["family_rankings"]}
+    base_cats = {c["target_id"]: c for c in base_rank.get("category_rankings", [])}
+    curr_cats = {c["target_id"]: c for c in curr_rank.get("category_rankings", [])}
 
     fam_diffs = []
     for fid in sorted(set(base_fams.keys()) | set(curr_fams.keys())):
@@ -589,6 +646,27 @@ def diff_runs(base_run_dir: str, curr_run_dir: str) -> Dict[str, Any]:
         )
     fam_diffs.sort(key=lambda x: x["delta_actual_cycles"])
 
+    cat_diffs = []
+    for cid in sorted(set(base_cats.keys()) | set(curr_cats.keys())):
+        bc = base_cats.get(cid, {})
+        cc = curr_cats.get(cid, {})
+        b_act = bc.get("actual_cycles", 0)
+        c_act = cc.get("actual_cycles", 0)
+        b_os = bc.get("oracle_serial_cycles", 0)
+        c_os = cc.get("oracle_serial_cycles", 0)
+        cat_diffs.append(
+            {
+                "category": cid,
+                "base_actual_cycles": b_act,
+                "curr_actual_cycles": c_act,
+                "delta_actual_cycles": c_act - b_act,
+                "base_oracle_cycles": b_os,
+                "curr_oracle_cycles": c_os,
+                "delta_oracle_cycles": c_os - b_os,
+            }
+        )
+    cat_diffs.sort(key=lambda x: x["delta_actual_cycles"])
+
     return {
         "base_run_id": base_rank["run_id"],
         "curr_run_id": curr_rank["run_id"],
@@ -600,6 +678,7 @@ def diff_runs(base_run_dir: str, curr_run_dir: str) -> Dict[str, Any]:
         "e2e_oracle_curr_cycles": c_ora,
         "e2e_oracle_delta_cycles": c_ora - b_ora,
         "family_diffs": fam_diffs,
+        "category_diffs": cat_diffs,
     }
 
 
@@ -687,6 +766,8 @@ def iterate_run(
     tag: str = "",
     note: str = "",
     fulfill_probes: Optional[List[str]] = None,
+    applied_changes: Optional[List[str]] = None,
+    focus_targets: Optional[List[str]] = None,
     sort_by: str = "serial",
 ) -> Dict[str, Any]:
     """Advance an existing run to a new iteration inside iterations/ (zero root duplication)."""
@@ -760,10 +841,12 @@ def iterate_run(
     ranking = rank_snapshot(aligned, sort_by=sort_by)
     _save_json(os.path.join(iter_dir, "ranking.json"), ranking)
 
-    # 4. Compute diff_from_prev.json
+    # 4. Compute diff_from_prev.json (including applied recommendations & focus targets)
     diff_prev = diff_runs(prev_iter_dir, iter_dir)
     diff_prev["base_run_id"] = prev_iter_id
     diff_prev["curr_run_id"] = iter_id
+    diff_prev["applied_changes"] = list(applied_changes or ([] if not note else [note]))
+    diff_prev["focus_targets"] = list(focus_targets or [])
     _save_json(os.path.join(iter_dir, "diff_from_prev.json"), diff_prev)
 
     # 5. Smart ledger carry-forward across iterations (ledger.json lives at run_dir root)
