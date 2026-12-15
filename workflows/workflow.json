@@ -8,7 +8,7 @@
     "properties": {
       "run_id": {
         "type": "string",
-        "description": "Run ID under DiffPerf_Workflow/runs/ with completed Step 1 & Step 2."
+        "description": "Run ID under DiffPerf-Workflow/runs/ with completed Step 1 & Step 2."
       },
       "target": {
         "type": "string",

@@ -47,7 +47,7 @@ flowchart TD
 
 ### Step 1：双项目标准契约导入与运行时 DAG 对齐（Ingest & Graph Alignment）
 
-**核心原则**：将 **`LLMCompass`（Oracle Provider）** 与 **`XSAI / xsai-env`（Actual Provider）** 作为两个完全并列的外部可调用项目。`DiffPerf_Workflow` 不直接耦合两者内部源码，而是通过**标准化 JSON 契约**接收两侧导出的数据（已有对比 CSV 也可经薄适配器转为同一契约）：
+**核心原则**：将 **`LLMCompass`（Oracle Provider）** 与 **`XSAI / xsai-env`（Actual Provider）** 作为两个完全并列的外部可调用项目。`DiffPerf-Workflow` 不直接耦合两者内部源码，而是通过**标准化 JSON 契约**接收两侧导出的数据（已有对比 CSV 也可经薄适配器转为同一契约）：
 
 * **双侧标准输入契约**：
   1. **`oracle_snapshot.json`（由 `LLMCompass` 侧导出）**：
@@ -139,6 +139,18 @@ $$\text{Total\_Gap} = \Delta C_{\text{model}} + \Delta C_{\text{sw}} + \Delta C_
     3. `--kind sw_opt / uarch_opt`（优化重跑）：通过 `--applied` 与 `--focus-target` 记录本轮具体落地了上一轮的哪些建议；`report.md` 会**先以表格报告 `0.1 Optimization Impact`（优化前后 E2E、目标算子及剩余算子的周期/加速比对比）**，再展开新一轮 S1–S4 数据与建议；同时继承未变更的 S3A 结论，仅重置受影响目标的 S3B/S3C，自动重排 Step 2 捕捉热点迁移。
   * **历史合并（`diffperf merge-iter`）**：可将两个已有 Run 合并为同一迭代目录。
 
+### Step 5：执行器解耦的 S3B 自动软件优化闭环（`diffperf loop`）
+
+为使 Agent 能够围绕 S3B 建议持续自动迭代，同时避免流程与具体构建/硬件命令强耦合，采用**“通用循环引擎 + 可插拔场景执行器”**两层解耦设计：
+
+* **通用循环引擎（`diffperf/opt_loop.py` + `diffperf loop {init,preflight,status,step}`）**：
+  * 完全不感知具体硬件或构建脚本，仅依赖 3 个标准接口（`BaseExecutor.preflight / build_and_verify / measure`）；
+  * 支持从已有迭代目录（如 `qwen3_0.6b_pp128_261203_campaign`）或全新 run 启动；
+  * 每实现一项 S3B 建议，按 **`功能正确性校验 → 性能评估 → 隔离沙箱试算 → 有收益则独立 git commit 并推进 run 迭代 / 失败或无收益则自动 git reset --hard 回滚`** 原子执行；
+  * 统一停机约束：达到时间上限（如 `--max-hours 24`）、端到端与 Oracle 差距小于阈值（如 `--gap-pct 10`）、S3B 优化空间收敛（`STOP_CONVERGED_S3B`）或达到最大试次。
+* **场景执行器插件（`executors/xsai_pldm_z1.py` + `executors/xsai_pldm_z1.json`）**：
+  * 封装当前 XSAI 场景的 4 步实操：`make -C firmware/riscv-rootfs/apps/llama.cpp riscv` → `./scripts/build-and-upload-workload-pldm.sh` → `make run-nemu` 正确性校验 → 通过 `z1host` 等待空闲板卡并执行 `make pldm-run` 采集日志与释放校验。切换其他硬件/仿真器只需替换执行器文件，无需改动核心流程。
+
 ---
 
 ## 3. 工具化与可调用 Agent 的代码架构设计
@@ -152,7 +164,7 @@ flowchart LR
         XS["XSAI / xsai-env<br/>(Actual Provider)<br/>llama.cpp 埋点 / PMU / RTL 计数器导出"]
     end
 
-    subgraph DP["DiffPerf_Workflow (分析中枢)"]
+    subgraph DP["DiffPerf-Workflow (分析中枢)"]
         C["标准 JSON 契约<br/>oracle_snapshot.json<br/>actual_snapshot.json<br/>probe_result.json"]
         ENG["确定性引擎 (diffperf/)<br/>Ingest / DAG What-If Ranker / Ledger"]
         AGT["Agent 编排层<br/>SKILL.md + run_workflow (3A -> 3B -> 3C)"]
@@ -168,7 +180,7 @@ flowchart LR
 ```
 
 ```text
-DiffPerf_Workflow/
+DiffPerf-Workflow/
 ├── DESIGN.md                      # 本设计文档
 ├── SKILL.md                       # Agent Skill 规范：指导任意对话中的 Agent 按标准流程调用 DiffPerf
 ├── diffperf/                      # 确定性核心 Python 包（可独立作为 CLI / Python 库使用）
@@ -245,9 +257,9 @@ python -m diffperf diff --base qwen3_0.6b_pp128_v1 --curr qwen3_0.6b_pp128_v2
 ### 3.3 Agent 复用方式（双入口）
 
 1. **交互式单对话复用（Skill 入口）**：
-   * 通过 `DiffPerf_Workflow/SKILL.md`（可软链至 `~/.agents/skills/diffperf`），在任意对话中直接要求 Agent “使用 DiffPerf 分析 `<run_id>` 的 Top-1 算子”，Agent 即按标准 CLI + 3A→3B→3C 顺序交互推进，并在需要补采数据时向用户输出精确命令。
+   * 通过 `DiffPerf-Workflow/SKILL.md`（可软链至 `~/.agents/skills/diffperf`），在任意对话中直接要求 Agent “使用 DiffPerf 分析 `<run_id>` 的 Top-1 算子”，Agent 即按标准 CLI + 3A→3B→3C 顺序交互推进，并在需要补采数据时向用户输出精确命令。
 2. **批处理/自动化流水线（`run_workflow` 入口）**：
-   * 通过 `run_workflow(ScriptPath=".../DiffPerf_Workflow/workflows/diffperf_analyze.py", Args={"run_id": "...", "top_k": 3})`，由 Python 编排脚本自动完成 `rank` → 逐个目标执行 `3A -> 3B -> 3C` Agent 流水线 → 写入 `ledger.json` → 输出汇总 `report.md`。
+   * 通过 `run_workflow(ScriptPath=".../DiffPerf-Workflow/workflows/diffperf_analyze.py", Args={"run_id": "...", "top_k": 3})`，由 Python 编排脚本自动完成 `rank` → 逐个目标执行 `3A -> 3B -> 3C` Agent 流水线 → 写入 `ledger.json` → 输出汇总 `report.md`。
 
 ---
 

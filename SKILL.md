@@ -11,7 +11,7 @@ description: >-
 
 # DiffPerf Workflow Skill
 
-`DiffPerf_Workflow` treats **`LLMCompass` (Oracle Provider)** and **`XSAI / xsai-env` (Actual Provider)** as two parallel external projects communicating via standardized JSON contracts.
+`DiffPerf-Workflow` treats **`LLMCompass` (Oracle Provider)** and **`XSAI / xsai-env` (Actual Provider)** as two parallel external projects communicating via standardized JSON contracts.
 
 ## Core Principles
 
@@ -66,14 +66,12 @@ When implementing or modifying any XSAI AME/matrix kernel (`xsai-env/software/ll
 
 ## Standard Commands
 
-Run from `/nfs/home/cailuoshan/AIPerfAnalysis/DiffPerf_Workflow`:
+Run from `/nfs/home/cailuoshan/AIPerfAnalysis/DiffPerf-Workflow`:
 
 ```bash
 # Step 1a: Cold-start from XSAI log or compare CSV -> dual-provider JSON contracts
 python3 -m diffperf adapt-xsai-log --log <xsai.log> --run-id <run_id>
-python3 -m diffperf adapt-csv \
-  --compare-csv /nfs/home/cailuoshan/AIPerfAnalysis/qwen3_0.6b_prefill_minimal_oracle_vs_actual.csv \
-  --run-id <run_id>
+python3 -m diffperf adapt-csv --compare-csv <csv_file_path> --run-id <run_id>
 
 # Step 1b: Validate & align Oracle + Actual contracts onto runtime DAG
 python3 -m diffperf ingest --run-id <run_id>
@@ -98,8 +96,38 @@ python3 -m diffperf report --run-id <run_id>
 python3 -m diffperf diff --base <run_v1> --curr <run_v2>
 ```
 
+## Automated S3B Software Optimization Loop (Executor-Decoupled)
+
+DiffPerf separates the **generic S3B optimization loop** (`diffperf/opt_loop.py`) from **scenario-specific executors** (`executors/<name>.py` subclassing `BaseExecutor` with 3 methods: `preflight`, `build_and_verify`, `measure`).
+
+### Loop Lifecycle (Works on Existing or New Runs)
+
+1. **Initialize loop** on an existing campaign run (e.g., `qwen3_0.6b_pp128_261203_campaign`) or a new run:
+   ```bash
+   python3 -m diffperf loop init \
+     --run-id <run_id> \
+     --executor executors/xsai_pldm_z1.py:XsaiPldmZ1Executor \
+     --config executors/xsai_pldm_z1.json \
+     --source-repo /nfs/home/cailuoshan/AIPerfAnalysis/xsai-env/software/llama.cpp \
+     --max-hours 24 --gap-pct 10
+   ```
+2. **Preflight** (read-only check of source repo, run state, and hardware connectivity—e.g. Z1 SSH + `test_server`—without launching a perf run):
+   ```bash
+   python3 -m diffperf loop preflight --run-id <run_id>
+   ```
+3. **Iterate until Stop Condition** (`STOP_TIME_LIMIT`, `STOP_CONVERGED_E2E` when E2E gap vs Oracle `< gap_pct`, `STOP_CONVERGED_S3B`, or `STOP_MAX_TRIALS`):
+   - Check `python3 -m diffperf loop status --run-id <run_id>` to inspect stop status and the ranked remaining S3B backlog.
+   - Implement **one** S3B software optimization in `--source-repo` (following the XSAI AME Guardrails above).
+   - Run one atomic trial (build + correctness verify → perf measure → **accept & independent git commit** OR **automatic git rollback**):
+     ```bash
+     python3 -m diffperf loop step \
+       --run-id <run_id> --target <target_id> \
+       --summary "<concise change>" --applied "<prior 3B finding>"
+     ```
+   - If `ACCEPTED`, re-run Step 3A/3B on the new Top-1 target to refresh the S3B backlog, then repeat.
+
 ## Automated Multi-Agent Orchestration
 
 To run Stage 3A -> 3B -> 3C automatically with schema-enforced Auditor Agents, invoke `run_workflow` on:
-- `/nfs/home/cailuoshan/AIPerfAnalysis/DiffPerf_Workflow/workflows/diffperf_analyze.py`
+- `/nfs/home/cailuoshan/AIPerfAnalysis/DiffPerf-Workflow/workflows/diffperf_analyze.py`
 with `Args={"run_id": "<run_id>", "target": "<target_id_or_auto>", "max_stage": "C"}`.

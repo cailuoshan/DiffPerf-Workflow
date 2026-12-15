@@ -1,6 +1,6 @@
 """Dynamic run_workflow orchestrator for DiffPerf Step 3 (3A -> 3B -> 3C) attribution.
 
-Run via `run_workflow(ScriptPath=".../DiffPerf_Workflow/workflows/diffperf_analyze.py", Args={...})`.
+Run via `run_workflow(ScriptPath=".../DiffPerf-Workflow/workflows/diffperf_analyze.py", Args={...})`.
 Expects Step 1 (`ingest`) and Step 2 (`rank`) to have already produced snapshot.json & ranking.json.
 """
 
@@ -9,7 +9,7 @@ import os
 import subprocess
 import sys
 
-DIFFPERF_ROOT = "/nfs/home/cailuoshan/AIPerfAnalysis/DiffPerf_Workflow"
+DIFFPERF_ROOT = "/nfs/home/cailuoshan/AIPerfAnalysis/DiffPerf-Workflow"
 LLMCOMPASS_ROOT = "/nfs/home/cailuoshan/AIPerfAnalysis/LLMCompass"
 XSAI_ROOT = "/nfs/home/cailuoshan/AIPerfAnalysis/xsai-env"
 
@@ -60,7 +60,7 @@ for stage in STAGE_ORDER:
     schema = ctx["expected_output_schema"]
 
     prompt = (
-        f"You are the {STAGE_ROLES[stage]} in DiffPerf_Workflow.\n"
+        f"You are the {STAGE_ROLES[stage]} in DiffPerf-Workflow.\n"
         f"Target: `{target}` in run `{run_id}` (Stage 3{stage}).\n"
         f"Repositories available for read-only inspection:\n"
         f"- LLMCompass (Oracle Provider): {LLMCOMPASS_ROOT}\n"

@@ -1,4 +1,4 @@
-# DiffPerf_Workflow
+# DiffPerf Workflow
 
 **Agent-Assisted Differential Performance Analysis Workflow for XSAI Optimization**
 
@@ -29,7 +29,7 @@ When evaluating workloads (e.g., `llama.cpp` running `Qwen3-0.6B` prefill/decode
 ## Repository Structure
 
 ```text
-DiffPerf_Workflow/
+DiffPerf-Workflow/
 ├── README.md                  # Project overview and usage guide
 ├── DESIGN.md                  # Detailed methodology and architecture design
 ├── SKILL.md                   # Agent skill specification for interactive use
@@ -53,7 +53,7 @@ DiffPerf_Workflow/
 
 ## Quick Start & Usage
 
-Run all commands from the `DiffPerf_Workflow/` root directory (requires Python 3.9+, no third-party packages needed for the core engine).
+Run all commands from the `DiffPerf-Workflow/` root directory (requires Python 3.9+, no third-party packages needed for the core engine).
 
 ### 1. CLI Workflow (Step-by-Step)
 

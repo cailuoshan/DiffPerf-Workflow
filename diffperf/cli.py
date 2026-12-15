@@ -24,6 +24,12 @@ from diffperf.ledger import (
     merge_runs_as_iterations,
     record_stage_result,
 )
+from diffperf.opt_loop import (
+    check_loop_status,
+    init_loop,
+    preflight_loop,
+    run_trial_step,
+)
 from diffperf.ranker import rank_snapshot
 from diffperf.schema import (
     ActualSnapshot,
@@ -288,6 +294,52 @@ def cmd_merge_iter(args: argparse.Namespace) -> None:
     print(f"  Unified Report: {res['report_path']}")
 
 
+def cmd_loop_init(args: argparse.Namespace) -> None:
+    rdir = _run_dir(args.runs_root, args.run_id)
+    state = init_loop(
+        rdir,
+        executor_spec=args.executor,
+        config_path=args.config,
+        source_repo=args.source_repo,
+        max_hours=args.max_hours,
+        gap_pct=args.gap_pct,
+        min_gain_pct=args.min_gain_pct,
+        max_trials=args.max_trials,
+    )
+    print(f"[OK] Initialized S3B optimization loop for '{state['run_id']}'")
+    print(
+        f"  Executor={state['executor_spec']} | Source={state['source_repo']} | "
+        f"Budget={args.max_hours}h | StopGap<{args.gap_pct}% | MinGain>={args.min_gain_pct}%"
+    )
+
+
+def cmd_loop_status(args: argparse.Namespace) -> None:
+    rdir = _run_dir(args.runs_root, args.run_id)
+    res = check_loop_status(rdir)
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+
+
+def cmd_loop_preflight(args: argparse.Namespace) -> None:
+    rdir = _run_dir(args.runs_root, args.run_id)
+    res = preflight_loop(rdir)
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+    if not res["ok"]:
+        sys.exit(1)
+
+
+def cmd_loop_step(args: argparse.Namespace) -> None:
+    rdir = _run_dir(args.runs_root, args.run_id)
+    res = run_trial_step(
+        rdir,
+        target=args.target,
+        summary=args.summary,
+        applied=args.applied or [],
+        tag=args.tag,
+        skip_measure=args.skip_measure,
+    )
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="diffperf",
@@ -296,7 +348,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--runs-root",
         default=DEFAULT_RUNS_ROOT,
-        help="Root directory for persisted runs (default: DiffPerf_Workflow/runs).",
+        help="Root directory for persisted runs (default: DiffPerf-Workflow/runs).",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -389,6 +441,37 @@ def build_parser() -> argparse.ArgumentParser:
     p_mrg.add_argument("--curr-note", default="Optimized iteration")
     p_mrg.add_argument("--curr-kind", choices=["probe", "model_cal", "sw_opt", "uarch_opt"], default="sw_opt")
     p_mrg.set_defaults(func=cmd_merge_iter)
+
+    p_loop = sub.add_parser("loop", help="Automated S3B software optimization loop (executor-decoupled).")
+    loop_sub = p_loop.add_subparsers(dest="loop_cmd", required=True)
+
+    p_li = loop_sub.add_parser("init", help="Initialize loop constraints & pluggable executor on an existing or new run.")
+    p_li.add_argument("--run-id", required=True)
+    p_li.add_argument("--executor", required=True, help="Executor spec '<path.py>:<ClassName>'.")
+    p_li.add_argument("--config", default=None, help="Optional JSON config path for the executor.")
+    p_li.add_argument("--source-repo", required=True, help="Git repository where S3B optimizations are applied/committed.")
+    p_li.add_argument("--max-hours", type=float, default=24.0, help="Wall-clock time budget in hours (default: 24).")
+    p_li.add_argument("--gap-pct", type=float, default=10.0, help="Stop when E2E gap vs Oracle < gap_pct%% (default: 10).")
+    p_li.add_argument("--min-gain-pct", type=float, default=0.0, help="Min E2E reduction %% required to accept & commit (default: 0).")
+    p_li.add_argument("--max-trials", type=int, default=50)
+    p_li.set_defaults(func=cmd_loop_init)
+
+    p_ls = loop_sub.add_parser("status", help="Check stop conditions, E2E gap, trial stats, and remaining S3B backlog.")
+    p_ls.add_argument("--run-id", required=True)
+    p_ls.set_defaults(func=cmd_loop_status)
+
+    p_lp = loop_sub.add_parser("preflight", help="Read-only check of run state, source repo, and executor/hardware connectivity.")
+    p_lp.add_argument("--run-id", required=True)
+    p_lp.set_defaults(func=cmd_loop_preflight)
+
+    p_lt = loop_sub.add_parser("step", help="Verify, measure, and accept+commit (or rollback) one implemented S3B optimization.")
+    p_lt.add_argument("--run-id", required=True)
+    p_lt.add_argument("--target", required=True, help="Target operator/family ID being optimized.")
+    p_lt.add_argument("--summary", required=True, help="Concise description of this optimization.")
+    p_lt.add_argument("--applied", action="append", default=[], help="Prior S3B recommendation ID/description.")
+    p_lt.add_argument("--tag", default="")
+    p_lt.add_argument("--skip-measure", action="store_true", help="Stop after correctness verification (no hardware perf run).")
+    p_lt.set_defaults(func=cmd_loop_step)
 
     return parser
 
