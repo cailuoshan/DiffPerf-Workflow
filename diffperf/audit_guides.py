@@ -1,11 +1,11 @@
-"""Step 3: Standardized Checklists, JSON Output Schemas, and Probe Templates for Stages 3A/3B/3C."""
+"""Step 3: SW <-> HW Co-Design Checklists, JSON Output Schemas, and Audit Context Builder."""
 
 from typing import Any, Dict, List
 
 
 STAGE_CHECKLISTS: Dict[str, Dict[str, Any]] = {
     "A": {
-        "name": "Stage 3A: LLMCompass Model Alignment Audit",
+        "name": "Model Alignment Audit (Model-SW / Model-HW)",
         "goal": (
             "Determine whether LLMCompass omits or underestimates unavoidable architectural/ISA/format "
             "overheads for the target operator, and compute Calibrated_Oracle = Oracle + delta_model_cycles."
@@ -20,7 +20,7 @@ STAGE_CHECKLISTS: Dict[str, Dict[str, Any]] = {
         ],
     },
     "B": {
-        "name": "Stage 3B: Software & Optimal Mapping Audit",
+        "name": "SW Phase: Software & Optimal Mapping Audit",
         "goal": (
             "Given Calibrated_Oracle, inspect llama.cpp kernel implementation and runtime profile against "
             "LLMCompass best_mapping to isolate software optimization gap (delta_sw_cycles)."
@@ -35,7 +35,7 @@ STAGE_CHECKLISTS: Dict[str, Dict[str, Any]] = {
         ],
     },
     "C": {
-        "name": "Stage 3C: XSAI Microarchitecture Bottleneck Audit",
+        "name": "HW Phase: XSAI Microarchitecture Bottleneck Audit",
         "goal": (
             "After model calibration and software gap isolation, attribute remaining residual gap "
             "(delta_uarch_cycles) to specific XSAI microarchitectural units using hardware counters."
@@ -47,6 +47,45 @@ STAGE_CHECKLISTS: Dict[str, Dict[str, Any]] = {
             "Control & sync stalls: CUTE macro-op FIFO depth (4-entry), mrelease/macquire wait cycles, MSC deadlock avoidance stalls.",
             "Off-chip memory subsystem: DRAM controller effective bandwidth, row-buffer hit rate, prefetcher behavior.",
             "Evidence gate: if hardware PMU / RTL counters are missing, emit a ProbeRequest listing exact counters and falsifiable hypotheses.",
+        ],
+    },
+}
+
+
+CO_DESIGN_PHASE_GUIDES: Dict[str, Dict[str, Any]] = {
+    "SW": {
+        "name": "Step 3 (SW Phase): Software Optimization & Model-SW Alignment",
+        "goal": (
+            "Profile sub-stages of the active target operator, isolate and optimize software "
+            "bottlenecks (sw_opt), and calibrate software-side modeling assumptions in LLMCompass "
+            "(model_sw_align) until phase budget expires or marginal gain converges."
+        ),
+        "allowed_actions": ["probe_sw", "sw_opt", "model_sw_align"],
+        "checklist": [
+            "Sub-stage profile gate: if node cycles cannot separate quant/pack/compute/epilogue, issue ProbeRequest (XSAI).",
+            "Software optimization (sw_opt): check dispatch flags, tiling/reuse vs best_mapping, RVV vectorization, redundant packing/quantization.",
+            "Model-SW alignment (model_sw_align): check fused vs unfused op semantics, ISA op counts (e.g. no vfexp2 / Zvfbfmin), multi-step conversion, coherence flush.",
+            "XSAI AME guardrail: any new/resized MLA/MLB/MSC buffer MUST pre-fault pages via CPU write (memset) + `fence rw, rw`.",
+        ],
+    },
+    "HW": {
+        "name": "Step 3 (HW Phase): Fast-Path uArch Diagnosis & Slow-Path RTL Co-Design",
+        "goal": (
+            "Fast path (automated): collect PMU/RTL counters, perform Model-HW alignment "
+            "(model_hw_align), and run LLMCompass What-If gain estimation. "
+            "Slow path (approval-gated): if What-If proves significant E2E gain, apply RTL "
+            "microarchitecture optimization (hw_opt) and return to SW Phase to exploit new HW."
+        ),
+        "allowed_actions": ["probe_hw", "model_hw_align", "hw_whatif", "hw_opt"],
+        "subphases": {
+            "fast": "Automated: collect PMU/RTL counters + calibrate LLMCompass HW params + What-If E2E evaluation.",
+            "slow": "Approval-gated: modify XSAI RTL & rebuild Palladium image, then return to SW Phase.",
+        },
+        "checklist": [
+            "Hardware counter gate: if PMU / RTL counters are missing, emit ProbeRequest (XSAI) with falsifiable hypotheses.",
+            "Model-HW alignment (model_hw_align): calibrate effective L2/L3/DRAM bandwidth, PE bubbles, FIFO depth stalls, or sync overhead in LLMCompass.",
+            "What-If gate: quantify predicted E2E speedup of proposed uArch change before requesting slow-path RTL approval.",
+            "Slow-path RTL optimization (hw_opt): only execute after human approval; once validated, switch back to SW Phase.",
         ],
     },
 }
@@ -150,10 +189,18 @@ def build_audit_context(
     attached_probes: List[Dict[str, Any]],
     iteration_context: Dict[str, Any] = None,
 ) -> Dict[str, Any]:
-    """Assemble a self-contained JSON context packet for a Stage 3A/3B/3C Auditor Agent."""
+    """Assemble a self-contained JSON context packet for SW/HW Co-Design Auditor Agents."""
     stage_u = stage.upper()
-    if stage_u not in STAGE_CHECKLISTS:
-        raise ValueError(f"Unsupported stage '{stage}', expected 'A', 'B', or 'C'.")
+    if stage_u in CO_DESIGN_PHASE_GUIDES:
+        guide = CO_DESIGN_PHASE_GUIDES[stage_u]
+        schema = STAGE_RESULT_SCHEMAS["B" if stage_u == "SW" else "C"]
+    elif stage_u in STAGE_CHECKLISTS:
+        guide = STAGE_CHECKLISTS[stage_u]
+        schema = STAGE_RESULT_SCHEMAS[stage_u]
+    else:
+        raise ValueError(
+            f"Unsupported stage/phase '{stage}', expected 'SW', 'HW', 'A', 'B', or 'C'."
+        )
 
     # Locate target metrics in ranking (check family -> category -> node)
     target_rank = None
@@ -176,8 +223,8 @@ def build_audit_context(
         "run_id": snapshot_dict.get("run_id"),
         "target_id": target_id,
         "stage": stage_u,
-        "guide": STAGE_CHECKLISTS[stage_u],
-        "expected_output_schema": STAGE_RESULT_SCHEMAS[stage_u],
+        "guide": guide,
+        "expected_output_schema": schema,
         "target_ranking_summary": target_rank,
         "member_node_details": member_details,
         "current_ledger_entry": ledger_entry,

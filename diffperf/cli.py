@@ -25,10 +25,12 @@ from diffperf.ledger import (
     record_stage_result,
 )
 from diffperf.opt_loop import (
+    advance_phase,
     check_loop_status,
     init_loop,
     preflight_loop,
     run_trial_step,
+    switch_target,
 )
 from diffperf.ranker import rank_snapshot
 from diffperf.schema import (
@@ -301,15 +303,26 @@ def cmd_loop_init(args: argparse.Namespace) -> None:
         executor_spec=args.executor,
         config_path=args.config,
         source_repo=args.source_repo,
+        target=args.target,
+        hw_executor_spec=args.hw_executor,
+        hw_config_path=args.hw_config,
+        hw_source_repo=args.hw_source_repo,
         max_hours=args.max_hours,
         gap_pct=args.gap_pct,
         min_gain_pct=args.min_gain_pct,
         max_trials=args.max_trials,
+        phase_max_trials=args.phase_max_trials,
+        phase_max_hours=args.phase_max_hours,
+        max_no_gain_streak=args.max_no_gain_streak,
+        rerank_every_rounds=args.rerank_every_rounds,
+        require_hw_approval=not args.no_hw_approval,
     )
-    print(f"[OK] Initialized S3B optimization loop for '{state['run_id']}'")
+    print(f"[OK] Initialized SW<->HW co-design loop for '{state['run_id']}'")
     print(
-        f"  Executor={state['executor_spec']} | Source={state['source_repo']} | "
-        f"Budget={args.max_hours}h | StopGap<{args.gap_pct}% | MinGain>={args.min_gain_pct}%"
+        f"  Target={state['active_target']} | Phase={state['phase']} | "
+        f"Budget={args.max_hours}h | StopGap<{args.gap_pct}% | "
+        f"PhaseBudget={args.phase_max_trials} trials/{args.phase_max_hours}h | "
+        f"ReRankEvery={args.rerank_every_rounds} rounds"
     )
 
 
@@ -333,9 +346,31 @@ def cmd_loop_step(args: argparse.Namespace) -> None:
         rdir,
         target=args.target,
         summary=args.summary,
+        action_type=args.action_type,
         applied=args.applied or [],
         tag=args.tag,
+        oracle_path=args.oracle,
         skip_measure=args.skip_measure,
+    )
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+
+
+def cmd_loop_next_phase(args: argparse.Namespace) -> None:
+    rdir = _run_dir(args.runs_root, args.run_id)
+    res = advance_phase(
+        rdir,
+        note=args.note,
+        approve_hw_slow=args.approve_hw,
+    )
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+
+
+def cmd_loop_switch_target(args: argparse.Namespace) -> None:
+    rdir = _run_dir(args.runs_root, args.run_id)
+    res = switch_target(
+        rdir,
+        new_target=args.target,
+        mark_current_done=not args.keep_current,
     )
     print(json.dumps(res, indent=2, ensure_ascii=False))
 
@@ -378,17 +413,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_rank.add_argument("--top", type=int, default=10)
     p_rank.set_defaults(func=cmd_rank)
 
-    p_ctx = sub.add_parser("audit-context", help="Step 3: Export standardized context packet for Stage A/B/C.")
+    p_ctx = sub.add_parser("audit-context", help="Step 3: Export standardized context packet for SW/HW co-design (or A/B/C).")
     p_ctx.add_argument("--run-id", required=True)
     p_ctx.add_argument("--target", required=True)
-    p_ctx.add_argument("--stage", choices=["A", "B", "C", "a", "b", "c"], required=True)
+    p_ctx.add_argument("--stage", choices=["SW", "HW", "sw", "hw", "A", "B", "C", "a", "b", "c"], required=True)
     p_ctx.add_argument("--out", default=None)
     p_ctx.set_defaults(func=cmd_audit_context)
 
-    p_rec = sub.add_parser("record", help="Step 3: Record Stage A/B/C audit result JSON into ledger.")
+    p_rec = sub.add_parser("record", help="Step 3: Record SW/HW/Model audit result JSON into ledger.")
     p_rec.add_argument("--run-id", required=True)
     p_rec.add_argument("--target", required=True)
-    p_rec.add_argument("--stage", choices=["A", "B", "C", "a", "b", "c"], required=True)
+    p_rec.add_argument("--stage", choices=["SW", "HW", "MODEL", "sw", "hw", "model", "A", "B", "C", "a", "b", "c"], required=True)
     p_rec.add_argument("--result", required=True)
     p_rec.add_argument("--force", action="store_true")
     p_rec.set_defaults(func=cmd_record)
@@ -396,7 +431,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_preq = sub.add_parser("request-probe", help="Step 3: Create ProbeRequest for LLMCompass or XSAI.")
     p_preq.add_argument("--run-id", required=True)
     p_preq.add_argument("--target", required=True)
-    p_preq.add_argument("--stage", choices=["A", "B", "C", "a", "b", "c"], required=True)
+    p_preq.add_argument("--stage", choices=["SW", "HW", "sw", "hw", "A", "B", "C", "a", "b", "c"], required=True)
     p_preq.add_argument("--provider", choices=["LLMCompass", "XSAI"], required=True)
     p_preq.add_argument("--spec", required=True)
     p_preq.set_defaults(func=cmd_request_probe)
@@ -442,21 +477,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_mrg.add_argument("--curr-kind", choices=["probe", "model_cal", "sw_opt", "uarch_opt"], default="sw_opt")
     p_mrg.set_defaults(func=cmd_merge_iter)
 
-    p_loop = sub.add_parser("loop", help="Automated S3B software optimization loop (executor-decoupled).")
+    p_loop = sub.add_parser("loop", help="Automated SW <-> HW co-design optimization loop (executor-decoupled).")
     loop_sub = p_loop.add_subparsers(dest="loop_cmd", required=True)
 
-    p_li = loop_sub.add_parser("init", help="Initialize loop constraints & pluggable executor on an existing or new run.")
+    p_li = loop_sub.add_parser("init", help="Initialize SW <-> HW co-design loop on an existing or new run.")
     p_li.add_argument("--run-id", required=True)
-    p_li.add_argument("--executor", required=True, help="Executor spec '<path.py>:<ClassName>'.")
-    p_li.add_argument("--config", default=None, help="Optional JSON config path for the executor.")
-    p_li.add_argument("--source-repo", required=True, help="Git repository where S3B optimizations are applied/committed.")
-    p_li.add_argument("--max-hours", type=float, default=24.0, help="Wall-clock time budget in hours (default: 24).")
-    p_li.add_argument("--gap-pct", type=float, default=10.0, help="Stop when E2E gap vs Oracle < gap_pct%% (default: 10).")
-    p_li.add_argument("--min-gain-pct", type=float, default=0.0, help="Min E2E reduction %% required to accept & commit (default: 0).")
+    p_li.add_argument("--executor", required=True, help="SW executor spec '<path.py>:<ClassName>'.")
+    p_li.add_argument("--config", default=None, help="Optional JSON config path for SW executor.")
+    p_li.add_argument("--source-repo", required=True, help="Git repo for SW optimizations.")
+    p_li.add_argument("--target", default=None, help="Initial target operator/family (default: global Top-1).")
+    p_li.add_argument("--hw-executor", default=None, help="Optional HW slow-path executor spec.")
+    p_li.add_argument("--hw-config", default=None, help="Optional HW executor JSON config.")
+    p_li.add_argument("--hw-source-repo", default=None, help="Optional RTL git repo for HW slow-path.")
+    p_li.add_argument("--max-hours", type=float, default=24.0, help="Global wall-clock budget in hours (default: 24).")
+    p_li.add_argument("--gap-pct", type=float, default=10.0, help="Convergence threshold vs Oracle %% (default: 10).")
+    p_li.add_argument("--min-gain-pct", type=float, default=0.0, help="Min E2E reduction %% to accept & commit (default: 0).")
     p_li.add_argument("--max-trials", type=int, default=50)
+    p_li.add_argument("--phase-max-trials", type=int, default=3, help="Max trials per SW/HW phase before switching.")
+    p_li.add_argument("--phase-max-hours", type=float, default=6.0, help="Max wall-clock hours per SW/HW phase.")
+    p_li.add_argument("--max-no-gain-streak", type=int, default=2, help="Consecutive non-improving trials before phase switch.")
+    p_li.add_argument("--rerank-every-rounds", type=int, default=2, help="Check global ranking every N full SW+HW rounds.")
+    p_li.add_argument("--no-hw-approval", action="store_true", help="Disable human approval gate for HW slow-path RTL edits.")
     p_li.set_defaults(func=cmd_loop_init)
 
-    p_ls = loop_sub.add_parser("status", help="Check stop conditions, E2E gap, trial stats, and remaining S3B backlog.")
+    p_ls = loop_sub.add_parser("status", help="Check two-level exit/phase-switch status and active target backlog.")
     p_ls.add_argument("--run-id", required=True)
     p_ls.set_defaults(func=cmd_loop_status)
 
@@ -464,14 +508,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_lp.add_argument("--run-id", required=True)
     p_lp.set_defaults(func=cmd_loop_preflight)
 
-    p_lt = loop_sub.add_parser("step", help="Verify, measure, and accept+commit (or rollback) one implemented S3B optimization.")
+    p_lt = loop_sub.add_parser("step", help="Execute one atomic co-design step (sw_opt / model_sw_align / model_hw_align / hw_opt).")
     p_lt.add_argument("--run-id", required=True)
-    p_lt.add_argument("--target", required=True, help="Target operator/family ID being optimized.")
-    p_lt.add_argument("--summary", required=True, help="Concise description of this optimization.")
-    p_lt.add_argument("--applied", action="append", default=[], help="Prior S3B recommendation ID/description.")
+    p_lt.add_argument("--target", default=None, help="Target operator/family (default: active_target).")
+    p_lt.add_argument("--summary", required=True, help="Concise description of this step.")
+    p_lt.add_argument(
+        "--action-type",
+        choices=["sw_opt", "model_sw_align", "model_hw_align", "hw_opt"],
+        default="sw_opt",
+    )
+    p_lt.add_argument("--oracle", default=None, help="New oracle_snapshot.json (required for model_sw_align / model_hw_align).")
+    p_lt.add_argument("--applied", action="append", default=[], help="Prior recommendation(s) applied.")
     p_lt.add_argument("--tag", default="")
-    p_lt.add_argument("--skip-measure", action="store_true", help="Stop after correctness verification (no hardware perf run).")
+    p_lt.add_argument("--skip-measure", action="store_true", help="Stop after correctness verification.")
     p_lt.set_defaults(func=cmd_loop_step)
+
+    p_np = loop_sub.add_parser("next-phase", help="Advance SW -> HW(fast), HW(fast) -> HW(slow) [--approve-hw], or HW -> SW.")
+    p_np.add_argument("--run-id", required=True)
+    p_np.add_argument("--note", default="", help="Phase transition summary / HW fast-path What-If conclusion.")
+    p_np.add_argument("--approve-hw", action="store_true", help="Approve HW slow-path RTL modification.")
+    p_np.set_defaults(func=cmd_loop_next_phase)
+
+    p_st = loop_sub.add_parser("switch-target", help="Switch active_target (auto global Top-1 or explicit --target) and reset to SW Phase.")
+    p_st.add_argument("--run-id", required=True)
+    p_st.add_argument("--target", default=None, help="Explicit target ID (omit to auto-pick next global Top-1).")
+    p_st.add_argument("--keep-current", action="store_true", help="Do not mark old target as completed.")
+    p_st.set_defaults(func=cmd_loop_switch_target)
 
     return parser
 

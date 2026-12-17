@@ -1,11 +1,23 @@
-"""Generic, executor-decoupled Step 3B software optimization loop for DiffPerf.
+"""Generic, executor-decoupled Step 3 SW <-> HW Co-Design Optimization Loop for DiffPerf.
 
-Design:
-- `BaseExecutor`: minimal 3-method interface (`preflight`, `build_and_verify`, `measure`)
-  that decouples target-specific build/test/hardware commands from the generic loop.
+Architecture:
+- `BaseExecutor`: minimal 3-method plugin interface (`preflight`, `build_and_verify`, `measure`)
+  decoupling target-specific build/verify/hardware commands from the generic loop.
 - `GitGuard`: independent commit on accepted gain; clean rollback on verify failure or no gain.
-- `OptLoop`: manages stop conditions (time budget, E2E Oracle gap < gap_pct, S3B convergence,
-  max trials), isolated trial evaluation, and persistent resumable state (`loop_state.json`).
+- Per-Operator Alternating Co-Design Loop (`SW <-> HW`):
+  - **SW Phase**: sub-stage profiling, XSAI software optimization (`sw_opt`), and Model-SW
+    alignment (`model_sw_align`).
+  - **HW Phase (Two-Step)**:
+    1. *Fast Path (`fast`, automated)*: PMU/RTL counters, Model-HW alignment (`model_hw_align`),
+       and LLMCompass What-If E2E gain estimation.
+    2. *Slow Path (`slow`, approval-gated)*: RTL microarchitecture change (`hw_opt`) + image
+       rebuild, then switch back to SW Phase to exploit the new hardware capability.
+- **Two-Level Exit Conditions**:
+  - Phase switch (`SW <-> HW`): phase trial/time budget exhausted OR `phase_no_gain_streak >= max_no_gain_streak`.
+  - Target exit (move to next operator): target converged (`< gap_pct`), dual-phase zero progress
+    in a full `SW+HW` round (anti-ping-pong), OR fixed-round global re-rank (`rerank_every_rounds`)
+    detects a new global Top-1 target.
+  - Global stop: `STOP_TIME_LIMIT`, `STOP_CONVERGED_E2E`, or `STOP_MAX_TRIALS`.
 """
 
 import abc
@@ -19,6 +31,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
+from diffperf.audit_guides import CO_DESIGN_PHASE_GUIDES
 from diffperf.ledger import active_iter_dir, iterate_run
 
 
@@ -49,7 +62,7 @@ class BaseExecutor(abc.ABC):
 
     @abc.abstractmethod
     def build_and_verify(self, trial_id: str, work_dir: str) -> Dict[str, Any]:
-        """Build modified software and run functional correctness test.
+        """Build modified software/hardware and run functional correctness test.
 
         Returns: {"passed": bool, "artifact": str, "detail": str, "log_path": str}
         """
@@ -136,29 +149,70 @@ def _loop_state_path(run_dir: str) -> str:
     return os.path.join(run_dir, "loop_state.json")
 
 
-def _extract_s3b_backlog(run_dir: str) -> List[Dict[str, Any]]:
-    """Extract remaining actionable Stage 3B software recommendations sorted by estimated cycles."""
+def _find_target_metrics(ranking: Dict[str, Any], target_id: str) -> Optional[Dict[str, Any]]:
+    for bucket in ("category_rankings", "family_rankings", "node_rankings"):
+        for item in ranking.get(bucket, []):
+            if item["target_id"] == target_id:
+                return item
+    return None
+
+
+def _pick_global_top_target(ranking: Dict[str, Any], exclude: Optional[List[str]] = None) -> str:
+    """Select highest serial-headroom target (preferring top category if larger than top family)."""
+    excl = set(exclude or [])
+    candidates: List[Dict[str, Any]] = []
+    for bucket in ("category_rankings", "family_rankings"):
+        for item in ranking.get(bucket, []):
+            if item["target_id"] not in excl:
+                candidates.append(item)
+                break
+    if not candidates:
+        return ranking["recommended_top_category"]
+    candidates.sort(key=lambda x: x["headroom_serial_cycles"], reverse=True)
+    return candidates[0]["target_id"]
+
+
+def _fresh_round_progress(ts: float) -> Dict[str, Any]:
+    return {
+        "sw_trials": 0,
+        "sw_accepted": 0,
+        "hw_trials": 0,
+        "hw_accepted": 0,
+        "phase_trials": 0,
+        "phase_no_gain_streak": 0,
+        "phase_started_ts": ts,
+        "hw_rtl_approved": False,
+        "hw_fast_note": "",
+    }
+
+
+def _extract_backlog(run_dir: str, target_filter: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Extract remaining actionable findings from ledger.json sorted by estimated cycles."""
     ledger_path = os.path.join(run_dir, "ledger.json")
     if not os.path.exists(ledger_path):
         return []
     ledger = _load_json(ledger_path)
     items: List[Dict[str, Any]] = []
     for tid, entry in ledger.get("targets", {}).items():
-        st_b = (entry.get("stages") or {}).get("B")
-        if not st_b:
+        if target_filter and tid != target_filter:
             continue
-        for f in st_b.get("findings", []):
-            est = int(f.get("estimated_cycles", 0))
-            if est <= 0:
+        for stage in ("B", "C", "A"):
+            st = (entry.get("stages") or {}).get(stage)
+            if not st:
                 continue
-            items.append(
-                {
-                    "target": tid,
-                    "item": f.get("item", ""),
-                    "estimated_cycles": est,
-                    "recommended_fix": f.get("recommended_fix", ""),
-                }
-            )
+            for f in st.get("findings", []):
+                est = int(f.get("estimated_cycles", 0))
+                if est <= 0:
+                    continue
+                items.append(
+                    {
+                        "target": tid,
+                        "stage": stage,
+                        "item": f.get("item") or f.get("unit") or "",
+                        "estimated_cycles": est,
+                        "recommended_fix": f.get("recommended_fix") or f.get("recommended_change") or "",
+                    }
+                )
     items.sort(key=lambda x: x["estimated_cycles"], reverse=True)
     return items
 
@@ -168,21 +222,33 @@ def init_loop(
     executor_spec: str,
     config_path: Optional[str],
     source_repo: str,
+    target: Optional[str] = None,
+    hw_executor_spec: Optional[str] = None,
+    hw_config_path: Optional[str] = None,
+    hw_source_repo: Optional[str] = None,
     max_hours: float = 24.0,
     gap_pct: float = 10.0,
     min_gain_pct: float = 0.0,
     max_trials: int = 50,
+    phase_max_trials: int = 3,
+    phase_max_hours: float = 6.0,
+    max_no_gain_streak: int = 2,
+    rerank_every_rounds: int = 2,
+    require_hw_approval: bool = True,
     now_ts: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Initialize (or reset) loop_state.json inside an existing or newly created run_dir."""
+    """Initialize SW <-> HW co-design loop_state.json on an existing or newly created run_dir."""
     idir = active_iter_dir(run_dir)
     snap_path = os.path.join(idir, "snapshot.json")
-    if not os.path.exists(snap_path):
+    rank_path = os.path.join(idir, "ranking.json")
+    if not os.path.exists(snap_path) or not os.path.exists(rank_path):
         raise FileNotFoundError(
-            f"Run at '{run_dir}' is missing snapshot.json ({snap_path}). Run Step 1 & Step 2 first."
+            f"Run at '{run_dir}' is missing snapshot.json or ranking.json. Run Step 1 & Step 2 first."
         )
     snap = _load_json(snap_path)
+    ranking = _load_json(rank_path)
     ts = now_ts if now_ts is not None else time.time()
+    active_target = target or _pick_global_top_target(ranking)
 
     state: Dict[str, Any] = {
         "run_id": snap["run_id"],
@@ -193,12 +259,27 @@ def init_loop(
         "executor_spec": executor_spec,
         "executor_config": os.path.abspath(config_path) if config_path else None,
         "source_repo": os.path.abspath(source_repo),
+        "hw_executor_spec": hw_executor_spec,
+        "hw_executor_config": os.path.abspath(hw_config_path) if hw_config_path else None,
+        "hw_source_repo": os.path.abspath(hw_source_repo) if hw_source_repo else None,
         "constraints": {
             "max_hours": float(max_hours),
             "gap_pct": float(gap_pct),
             "min_gain_pct": float(min_gain_pct),
             "max_trials": int(max_trials),
+            "phase_max_trials": int(phase_max_trials),
+            "phase_max_hours": float(phase_max_hours),
+            "max_no_gain_streak": int(max_no_gain_streak),
+            "rerank_every_rounds": int(rerank_every_rounds),
+            "require_hw_approval": bool(require_hw_approval),
         },
+        "active_target": active_target,
+        "phase": "SW",
+        "hw_subphase": "fast",
+        "completed_rounds": 0,
+        "round_progress": _fresh_round_progress(ts),
+        "completed_targets": [],
+        "phase_history": [],
         "baseline_e2e_cycles": snap["e2e_actual_cycles"],
         "baseline_oracle_cycles": snap["e2e_oracle_serial_cycles"],
         "trials": [],
@@ -210,7 +291,7 @@ def init_loop(
 def check_loop_status(
     run_dir: str, now_ts: Optional[float] = None
 ) -> Dict[str, Any]:
-    """Evaluate all stop conditions and return current loop progress & S3B backlog."""
+    """Evaluate two-level exit & phase-switch conditions for the SW <-> HW co-design loop."""
     state = _load_json(_loop_state_path(run_dir))
     idir = active_iter_dir(run_dir)
     snap = _load_json(os.path.join(idir, "snapshot.json"))
@@ -220,42 +301,70 @@ def check_loop_status(
 
     ts = now_ts if now_ts is not None else time.time()
     c = state["constraints"]
+    rp = state["round_progress"]
     remaining_sec = max(0.0, state["deadline_ts"] - ts)
+    phase_elapsed_hr = max(0.0, (ts - rp["phase_started_ts"]) / 3600.0)
+
     e2e_act = snap["e2e_actual_cycles"]
     e2e_ora = max(1, snap["e2e_oracle_serial_cycles"])
     e2e_gap_pct = ((e2e_act - e2e_ora) / e2e_ora) * 100.0
 
-    backlog = _extract_s3b_backlog(run_dir)
-    targets = ledger.get("targets", {})
+    target_id = state["active_target"]
+    t_rank = _find_target_metrics(ranking, target_id)
+    t_ledger = ledger.get("targets", {}).get(target_id, {})
+    t_act = t_rank["actual_cycles"] if t_rank else 0
+    t_cal_ora = max(
+        1,
+        t_ledger.get("calibrated_oracle_cycles")
+        or (t_rank["oracle_serial_cycles"] if t_rank else 1),
+    )
+    target_gap_pct = ((t_act - t_cal_ora) / t_cal_ora) * 100.0 if t_act > 0 else 0.0
 
-    # Check if any high-impact category/family (>=5% E2E headroom) is still unaudited or needs more SW work
-    unaudited_targets: List[str] = []
-    for item in ranking.get("family_rankings", []):
-        tid = item["target_id"]
-        if item["serial_e2e_gain_pct"] < 5.0:
-            continue
-        if tid not in targets:
-            unaudited_targets.append(tid)
-    continue_sw_targets = [
-        tid
-        for tid, t in targets.items()
-        if ((t.get("stages") or {}).get("B") or {}).get("gate_decision") == "CONTINUE_SW"
-        or ((t.get("stages") or {}).get("B") is None)
-    ]
-    s3b_converged = bool(targets) and not backlog and not unaudited_targets and not continue_sw_targets
-
+    # Level 1: Global stop conditions
     should_stop = False
     reason = "CONTINUE"
     if ts >= state["deadline_ts"]:
         should_stop, reason = True, "STOP_TIME_LIMIT"
     elif e2e_gap_pct < c["gap_pct"]:
         should_stop, reason = True, "STOP_CONVERGED_E2E"
-    elif s3b_converged:
-        should_stop, reason = True, "STOP_CONVERGED_S3B"
     elif len(state["trials"]) >= c["max_trials"]:
         should_stop, reason = True, "STOP_MAX_TRIALS"
-    elif not backlog and (continue_sw_targets or unaudited_targets):
-        reason = "NEEDS_S3B_AUDIT"
+
+    # Level 2: Target & Phase recommendations (when not globally stopped)
+    recommended_action = reason
+    if not should_stop:
+        phase = state["phase"]
+        hw_sub = state.get("hw_subphase", "fast")
+        phase_exhausted = (
+            rp["phase_trials"] >= c["phase_max_trials"]
+            or phase_elapsed_hr >= c["phase_max_hours"]
+            or rp["phase_no_gain_streak"] >= c["max_no_gain_streak"]
+        )
+        if t_act > 0 and target_gap_pct < c["gap_pct"]:
+            recommended_action = "TARGET_CONVERGED_SWITCH_NEXT"
+        elif (
+            state["completed_rounds"] > 0
+            and state["completed_rounds"] % max(1, c["rerank_every_rounds"]) == 0
+            and rp["phase_trials"] == 0
+            and phase == "SW"
+            and _pick_global_top_target(ranking, exclude=state.get("completed_targets")) != target_id
+        ):
+            recommended_action = "RERANK_SWITCH_TARGET"
+        elif phase == "SW":
+            recommended_action = "SWITCH_TO_HW_FAST" if phase_exhausted else "CONTINUE_SW"
+        else:
+            if hw_sub == "fast":
+                if phase_exhausted:
+                    recommended_action = "SWITCH_TO_SW_OR_APPROVE_HW_SLOW"
+                else:
+                    recommended_action = "CONTINUE_HW_FAST"
+            else:
+                if c["require_hw_approval"] and not rp.get("hw_rtl_approved"):
+                    recommended_action = "AWAIT_HW_SLOW_APPROVAL"
+                elif phase_exhausted:
+                    recommended_action = "SWITCH_TO_SW"
+                else:
+                    recommended_action = "CONTINUE_HW_SLOW"
 
     accepted = [t for t in state["trials"] if t["status"] == "ACCEPTED"]
     rejected = [t for t in state["trials"] if t["status"].startswith("REJECTED")]
@@ -264,18 +373,142 @@ def check_loop_status(
         "run_id": state["run_id"],
         "should_stop": should_stop,
         "reason": reason,
+        "recommended_action": recommended_action,
+        "active_target": target_id,
+        "phase": state["phase"],
+        "hw_subphase": state.get("hw_subphase", "fast") if state["phase"] == "HW" else None,
+        "phase_guide": CO_DESIGN_PHASE_GUIDES[state["phase"]]["name"],
+        "completed_rounds": state["completed_rounds"],
+        "rerank_every_rounds": c["rerank_every_rounds"],
+        "phase_trials": rp["phase_trials"],
+        "phase_no_gain_streak": rp["phase_no_gain_streak"],
         "remaining_hours": round(remaining_sec / 3600.0, 2),
         "e2e_actual_cycles": e2e_act,
         "e2e_oracle_cycles": e2e_ora,
         "e2e_gap_pct": round(e2e_gap_pct, 2),
-        "target_gap_pct": c["gap_pct"],
-        "top_category": ranking["recommended_top_category"],
-        "top_family": ranking["recommended_top_family"],
+        "target_actual_cycles": t_act,
+        "target_calibrated_oracle_cycles": t_cal_ora,
+        "target_gap_pct": round(target_gap_pct, 2),
+        "stop_gap_pct": c["gap_pct"],
+        "global_top_category": ranking["recommended_top_category"],
+        "global_top_family": ranking["recommended_top_family"],
         "trials_total": len(state["trials"]),
         "trials_accepted": len(accepted),
         "trials_rejected": len(rejected),
-        "next_s3b_candidates": backlog[:5],
-        "targets_needing_audit": continue_sw_targets + unaudited_targets[:3],
+        "active_target_backlog": _extract_backlog(run_dir, target_filter=target_id)[:5],
+    }
+
+
+def advance_phase(
+    run_dir: str,
+    note: str = "",
+    approve_hw_slow: bool = False,
+    now_ts: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Transition SW -> HW(fast), HW(fast) -> HW(slow) [if approved], or HW -> SW (completing a round)."""
+    state_path = _loop_state_path(run_dir)
+    state = _load_json(state_path)
+    ts = now_ts if now_ts is not None else time.time()
+    rp = state["round_progress"]
+    prev_phase = state["phase"]
+    prev_sub = state.get("hw_subphase", "fast")
+    c = state["constraints"]
+
+    event: Dict[str, Any] = {
+        "timestamp": _now_iso(),
+        "target": state["active_target"],
+        "from": f"{prev_phase}/{prev_sub}" if prev_phase == "HW" else prev_phase,
+        "note": note,
+    }
+
+    target_stalled = False
+    if prev_phase == "SW":
+        state["phase"] = "HW"
+        state["hw_subphase"] = "fast"
+        rp["phase_trials"] = 0
+        rp["phase_no_gain_streak"] = 0
+        rp["phase_started_ts"] = ts
+        rp["hw_rtl_approved"] = False
+    elif prev_phase == "HW" and prev_sub == "fast" and approve_hw_slow:
+        state["hw_subphase"] = "slow"
+        rp["hw_rtl_approved"] = True
+        rp["hw_fast_note"] = note
+        rp["phase_trials"] = 0
+        rp["phase_no_gain_streak"] = 0
+        rp["phase_started_ts"] = ts
+    else:
+        # HW (fast or slow) -> SW: completes one full SW+HW co-design round
+        dual_phase_zero_progress = (rp["sw_accepted"] == 0 and rp["hw_accepted"] == 0)
+        state["completed_rounds"] += 1
+        state["phase"] = "SW"
+        state["hw_subphase"] = "fast"
+        state["round_progress"] = _fresh_round_progress(ts)
+        if dual_phase_zero_progress:
+            target_stalled = True
+            if state["active_target"] not in state["completed_targets"]:
+                state["completed_targets"].append(state["active_target"])
+
+    event["to"] = (
+        f"{state['phase']}/{state['hw_subphase']}" if state["phase"] == "HW" else state["phase"]
+    )
+    event["completed_rounds"] = state["completed_rounds"]
+    event["target_stalled"] = target_stalled
+    state["phase_history"].append(event)
+    state["updated_at"] = _now_iso()
+    _save_json(state_path, state)
+
+    out_status = check_loop_status(run_dir, now_ts=ts)
+    if target_stalled and not out_status["should_stop"]:
+        out_status["recommended_action"] = "TARGET_STALLED_SWITCH_NEXT"
+    return {
+        "transition": event,
+        "rerank_due": (
+            state["phase"] == "SW"
+            and state["completed_rounds"] > 0
+            and state["completed_rounds"] % max(1, c["rerank_every_rounds"]) == 0
+        ),
+        "target_stalled": target_stalled,
+        "loop_status": out_status,
+    }
+
+
+def switch_target(
+    run_dir: str,
+    new_target: Optional[str] = None,
+    mark_current_done: bool = True,
+    now_ts: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Switch active_target (manually or via global re-rank) and reset round counters to SW Phase."""
+    state_path = _loop_state_path(run_dir)
+    state = _load_json(state_path)
+    idir = active_iter_dir(run_dir)
+    ranking = _load_json(os.path.join(idir, "ranking.json"))
+    ts = now_ts if now_ts is not None else time.time()
+
+    old_target = state["active_target"]
+    if mark_current_done and old_target not in state["completed_targets"]:
+        state["completed_targets"].append(old_target)
+
+    picked = new_target or _pick_global_top_target(ranking, exclude=state["completed_targets"])
+    state["active_target"] = picked
+    state["phase"] = "SW"
+    state["hw_subphase"] = "fast"
+    state["completed_rounds"] = 0
+    state["round_progress"] = _fresh_round_progress(ts)
+    state["phase_history"].append(
+        {
+            "timestamp": _now_iso(),
+            "event": "switch_target",
+            "from_target": old_target,
+            "to_target": picked,
+        }
+    )
+    state["updated_at"] = _now_iso()
+    _save_json(state_path, state)
+    return {
+        "from_target": old_target,
+        "to_target": picked,
+        "loop_status": check_loop_status(run_dir, now_ts=ts),
     }
 
 
@@ -287,56 +520,131 @@ def preflight_loop(run_dir: str) -> Dict[str, Any]:
     executor = load_executor(state["executor_spec"], state.get("executor_config"))
     exec_res = executor.preflight()
 
+    hw_preflight = None
+    if state.get("hw_executor_spec"):
+        hw_exec = load_executor(state["hw_executor_spec"], state.get("hw_executor_config"))
+        hw_preflight = hw_exec.preflight()
+
     return {
-        "ok": bool(exec_res.get("ok")),
+        "ok": bool(exec_res.get("ok")) and (hw_preflight["ok"] if hw_preflight else True),
         "run_id": state["run_id"],
         "source_repo": state["source_repo"],
         "source_head": git.head_short(),
         "source_dirty": git.has_changes(),
         "loop_status": status,
         "executor_preflight": exec_res,
+        "hw_executor_preflight": hw_preflight,
     }
 
 
 def run_trial_step(
     run_dir: str,
-    target: str,
-    summary: str,
+    target: Optional[str] = None,
+    summary: str = "",
+    action_type: str = "sw_opt",
     applied: Optional[List[str]] = None,
     tag: str = "",
+    oracle_path: Optional[str] = None,
     skip_measure: bool = False,
     now_ts: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Execute one atomic S3B trial: verify -> measure -> accept & commit OR rollback."""
+    """Execute one atomic co-design step:
+    - `model_sw_align` / `model_hw_align`: calibrate Oracle in-place (`kind='model_cal'`).
+    - `sw_opt` / `hw_opt`: verify -> measure -> isolated staging diff -> accept+commit OR rollback.
+    """
+    valid_actions = ("sw_opt", "model_sw_align", "model_hw_align", "hw_opt")
+    if action_type not in valid_actions:
+        raise ValueError(f"Invalid action_type '{action_type}'. Expected one of {valid_actions}.")
+
     state_path = _loop_state_path(run_dir)
     state = _load_json(state_path)
     status = check_loop_status(run_dir, now_ts=now_ts)
     if status["should_stop"]:
         return {"status": "SKIPPED_STOPPED", "reason": status["reason"], "loop_status": status}
 
-    git = GitGuard(state["source_repo"])
-    if not git.has_changes():
-        raise ValueError(
-            f"No uncommitted candidate changes found in source_repo '{state['source_repo']}'. "
-            "Implement one S3B optimization first before running `diffperf loop step`."
-        )
+    eff_target = target or state["active_target"]
+    rp = state["round_progress"]
+    c = state["constraints"]
+
+    # Gate slow-path RTL optimization on explicit human approval
+    if action_type == "hw_opt":
+        if c["require_hw_approval"] and not rp.get("hw_rtl_approved"):
+            raise PermissionError(
+                "HW slow-path RTL optimization (`hw_opt`) requires human approval first. "
+                "Run `diffperf loop next-phase --run-id <id> --approve-hw` after HW fast-path What-If."
+            )
 
     trial_idx = len(state["trials"]) + 1
-    safe_tag = (tag or f"{target}_t{trial_idx}").replace(" ", "_")
+    safe_tag = (tag or f"{eff_target}_{action_type}_t{trial_idx}").replace(" ", "_")
     trial_id = f"trial_{trial_idx:03d}_{safe_tag}"
     trial_dir = os.path.join(run_dir, "trials", trial_id)
     os.makedirs(trial_dir, exist_ok=True)
 
+    # Branch A: Model-SW or Model-HW Alignment (calibrates LLMCompass Oracle without HW rerun)
+    if action_type in ("model_sw_align", "model_hw_align"):
+        if not oracle_path:
+            raise ValueError(f"`--oracle <new_oracle.json>` is required for action_type='{action_type}'.")
+        iter_res = iterate_run(
+            run_dir,
+            oracle_path=oracle_path,
+            kind="model_cal",
+            tag=safe_tag,
+            note=summary or action_type,
+            applied_changes=list(applied or [f"{eff_target} ({action_type}): {summary}"]),
+            focus_targets=[eff_target],
+        )
+        record: Dict[str, Any] = {
+            "trial_id": trial_id,
+            "timestamp": _now_iso(),
+            "phase": state["phase"],
+            "action_type": action_type,
+            "target": eff_target,
+            "summary": summary,
+            "status": "ACCEPTED_MODEL_ALIGN",
+            "iter_id": iter_res["iter_id"],
+            "oracle_delta_cycles": iter_res["diff_from_prev"]["e2e_oracle_delta_cycles"],
+            "detail": f"Calibrated Oracle ({action_type}) -> {iter_res['iter_id']}.",
+        }
+        rp["phase_trials"] += 1
+        if state["phase"] == "SW":
+            rp["sw_trials"] += 1
+        else:
+            rp["hw_trials"] += 1
+        state["trials"].append(record)
+        state["updated_at"] = _now_iso()
+        _save_json(state_path, state)
+        record["loop_status_after"] = check_loop_status(run_dir, now_ts=now_ts)
+        return record
+
+    # Branch B: SW or HW Optimization (requires source_repo changes + build/verify + measure)
+    if action_type == "hw_opt":
+        repo_path = state.get("hw_source_repo") or state["source_repo"]
+        exec_spec = state.get("hw_executor_spec") or state["executor_spec"]
+        exec_cfg = state.get("hw_executor_config") or state.get("executor_config")
+    else:
+        repo_path = state["source_repo"]
+        exec_spec = state["executor_spec"]
+        exec_cfg = state.get("executor_config")
+
+    git = GitGuard(repo_path)
+    if not git.has_changes():
+        raise ValueError(
+            f"No uncommitted candidate changes found in '{repo_path}'. "
+            f"Implement one {action_type} change first before running `diffperf loop step`."
+        )
+
     base_commit = git.head()
     git.save_patch(os.path.join(trial_dir, "candidate.patch"))
-    executor = load_executor(state["executor_spec"], state.get("executor_config"))
+    executor = load_executor(exec_spec, exec_cfg)
 
-    record: Dict[str, Any] = {
+    record = {
         "trial_id": trial_id,
         "timestamp": _now_iso(),
-        "target": target,
+        "phase": state["phase"],
+        "action_type": action_type,
+        "target": eff_target,
         "summary": summary,
-        "applied": list(applied or [f"{target}: {summary}"]),
+        "applied": list(applied or [f"{eff_target} ({action_type}): {summary}"]),
         "base_commit": base_commit[:12],
         "commit": None,
         "e2e_before": status["e2e_actual_cycles"],
@@ -353,9 +661,16 @@ def run_trial_step(
         git.rollback(base_commit)
         record["status"] = "REJECTED_VERIFY_FAIL"
         record["detail"] = ver.get("detail", "Correctness test failed; rolled back.")
+        rp["phase_trials"] += 1
+        rp["phase_no_gain_streak"] += 1
+        if state["phase"] == "SW":
+            rp["sw_trials"] += 1
+        else:
+            rp["hw_trials"] += 1
         state["trials"].append(record)
         state["updated_at"] = _now_iso()
         _save_json(state_path, state)
+        record["loop_status_after"] = check_loop_status(run_dir, now_ts=now_ts)
         return record
 
     if skip_measure:
@@ -373,9 +688,11 @@ def run_trial_step(
         state["trials"].append(record)
         state["updated_at"] = _now_iso()
         _save_json(state_path, state)
+        record["loop_status_after"] = check_loop_status(run_dir, now_ts=now_ts)
         return record
 
-    # 3. Isolated staging evaluation via diffperf iterate (never pollutes run_dir on reject)
+    # 3. Isolated staging evaluation via diffperf iterate
+    iter_kind = "uarch_opt" if action_type == "hw_opt" else "sw_opt"
     with tempfile.TemporaryDirectory(prefix="diffperf_stage_") as tmpdir:
         staged_run = os.path.join(tmpdir, os.path.basename(os.path.abspath(run_dir)))
         shutil.copytree(run_dir, staged_run)
@@ -383,11 +700,11 @@ def run_trial_step(
             staged_run,
             log_path=meas.get("log_path"),
             actual_path=meas.get("actual_json"),
-            kind="sw_opt",
+            kind=iter_kind,
             tag=safe_tag,
             note=summary,
             applied_changes=record["applied"],
-            focus_targets=[target],
+            focus_targets=[eff_target],
         )
         diff_prev = staged_res["diff_from_prev"]
         old_e2e = diff_prev["e2e_actual_base_cycles"]
@@ -398,33 +715,43 @@ def run_trial_step(
     record["e2e_after"] = new_e2e
     record["gain_pct"] = round(gain_pct, 3)
 
-    min_gain = state["constraints"]["min_gain_pct"]
+    rp["phase_trials"] += 1
+    if state["phase"] == "SW":
+        rp["sw_trials"] += 1
+    else:
+        rp["hw_trials"] += 1
+
+    min_gain = c["min_gain_pct"]
     if new_e2e < old_e2e and gain_pct >= min_gain:
-        # 4a. ACCEPT: independent git commit + promote iteration into real run_dir
-        commit_msg = f"[DiffPerf][{target}] {summary} (E2E {gain_pct:+.2f}%)"
+        commit_msg = f"[DiffPerf][{eff_target}][{action_type}] {summary} (E2E {gain_pct:+.2f}%)"
         new_sha = git.commit(commit_msg)
         iter_res = iterate_run(
             run_dir,
             log_path=meas.get("log_path"),
             actual_path=meas.get("actual_json"),
-            kind="sw_opt",
+            kind=iter_kind,
             tag=safe_tag,
             note=summary,
             applied_changes=record["applied"],
-            focus_targets=[target],
+            focus_targets=[eff_target],
         )
         record["status"] = "ACCEPTED"
         record["commit"] = new_sha
         record["iter_id"] = iter_res["iter_id"]
         record["detail"] = f"Accepted & committed {new_sha}: E2E {old_e2e/1e6:.3f}M -> {new_e2e/1e6:.3f}M ({gain_pct:+.2f}%)."
+        rp["phase_no_gain_streak"] = 0
+        if state["phase"] == "SW":
+            rp["sw_accepted"] += 1
+        else:
+            rp["hw_accepted"] += 1
     else:
-        # 4b. REJECT: rollback source_repo cleanly
         git.rollback(base_commit)
         record["status"] = "REJECTED_NO_GAIN"
         record["detail"] = (
             f"Rejected & rolled back: E2E {old_e2e/1e6:.3f}M -> {new_e2e/1e6:.3f}M "
             f"({gain_pct:+.2f}% < min_gain {min_gain:.2f}%)."
         )
+        rp["phase_no_gain_streak"] += 1
 
     state["trials"].append(record)
     state["updated_at"] = _now_iso()

@@ -1,30 +1,25 @@
 {
   "name": "diffperf_analyze",
-  "entry": "diffperf_analyze.py",
-  "description": "Run DiffPerf Stage 3A -> 3B -> 3C waterfall attribution for a target operator or kernel family.",
-  "args": {
+  "version": "2.0",
+  "description": "Run DiffPerf Step 3 SW <-> HW co-design auditing for a target operator or kernel family.",
+  "args_schema": {
     "type": "object",
     "required": ["run_id"],
     "properties": {
       "run_id": {
         "type": "string",
-        "description": "Run ID under DiffPerf-Workflow/runs/ with completed Step 1 & Step 2."
+        "description": "Run ID under DiffPerf-Workflow/runs/<run_id>."
       },
       "target": {
         "type": "string",
         "default": "auto",
-        "description": "Target kernel family, category, or node name; 'auto' picks recommended_top_family."
+        "description": "Target operator/family ID, or 'auto' to pick active_target / global Top-1."
       },
-      "max_stage": {
+      "phase": {
         "type": "string",
-        "enum": ["A", "B", "C"],
-        "default": "C",
-        "description": "Highest attribution stage to run."
-      },
-      "stop_ratio": {
-        "type": "number",
-        "default": 1.2,
-        "description": "Stop waterfall early if residual ratio <= stop_ratio."
+        "enum": ["auto", "SW", "HW"],
+        "default": "auto",
+        "description": "Co-design phase to audit ('auto' reads loop_state.json or defaults to 'SW')."
       }
     }
   }

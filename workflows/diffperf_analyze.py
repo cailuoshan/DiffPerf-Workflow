@@ -1,4 +1,4 @@
-"""Dynamic run_workflow orchestrator for DiffPerf Step 3 (3A -> 3B -> 3C) attribution.
+"""Dynamic run_workflow orchestrator for DiffPerf Step 3 (SW <-> HW Co-Design) auditing.
 
 Run via `run_workflow(ScriptPath=".../DiffPerf-Workflow/workflows/diffperf_analyze.py", Args={...})`.
 Expects Step 1 (`ingest`) and Step 2 (`rank`) to have already produced snapshot.json & ranking.json.
@@ -15,8 +15,7 @@ XSAI_ROOT = "/nfs/home/cailuoshan/AIPerfAnalysis/xsai-env"
 
 run_id = args["run_id"]
 target = args.get("target", "auto")
-max_stage = args.get("max_stage", "C").upper()
-stop_ratio = float(args.get("stop_ratio", 1.2))
+requested_phase = args.get("phase", "auto").upper()
 run_dir = os.path.join(DIFFPERF_ROOT, "runs", run_id)
 
 
@@ -26,87 +25,72 @@ def run_cli(*cli_args):
     return res.stdout
 
 
-phase("Load Step 2 Ranking & Select Target")
+phase("Resolve Active Target & Co-Design Phase")
 meta_path = os.path.join(run_dir, "case_meta.json")
 if os.path.exists(meta_path):
     with open(meta_path, "r", encoding="utf-8") as f:
         active_dir = os.path.join(run_dir, "iterations", json.load(f)["current_iter"])
 else:
     active_dir = os.path.join(run_dir, "iterations", "iter_001_baseline")
-ranking_path = os.path.join(active_dir, "ranking.json")
-with open(ranking_path, "r", encoding="utf-8") as f:
+
+with open(os.path.join(active_dir, "ranking.json"), "r", encoding="utf-8") as f:
     ranking = json.load(f)
 
-if target == "auto":
-    target = ranking["recommended_top_family"]
-log(f"Selected target='{target}' for run_id='{run_id}' (max_stage={max_stage})")
+loop_state_path = os.path.join(run_dir, "loop_state.json")
+loop_state = json.load(open(loop_state_path, "r", encoding="utf-8")) if os.path.exists(loop_state_path) else {}
 
-STAGE_ORDER = ["A", "B", "C"]
-STAGE_ROLES = {
-    "A": "Model Alignment Auditor (LLMCompass)",
-    "B": "SW & Mapping Auditor (llama.cpp)",
-    "C": "uArch Bottleneck Auditor (XSAI)",
+if target == "auto":
+    target = loop_state.get("active_target") or ranking["recommended_top_category"]
+active_phase = (
+    loop_state.get("phase", "SW")
+    if requested_phase == "AUTO"
+    else requested_phase
+)
+log(f"Selected target='{target}', phase='{active_phase}' for run_id='{run_id}'")
+
+PHASE_ROLES = {
+    "SW": "SW Co-Design Auditor (llama.cpp + Model-SW Alignment)",
+    "HW": "HW Co-Design Auditor (XSAI uArch + Model-HW Alignment)",
 }
 
-summary = {"run_id": run_id, "target": target, "stages": {}}
+phase(f"Step 3 ({active_phase} Phase): {PHASE_ROLES[active_phase]}")
+ctx_json = run_cli("audit-context", "--run-id", run_id, "--target", target, "--stage", active_phase)
+ctx = json.loads(ctx_json)
+schema = ctx["expected_output_schema"]
 
-for stage in STAGE_ORDER:
-    if STAGE_ORDER.index(stage) > STAGE_ORDER.index(max_stage):
-        break
+prompt = (
+    f"You are the {PHASE_ROLES[active_phase]} in DiffPerf-Workflow.\n"
+    f"Target: `{target}` in run `{run_id}` (Phase: `{active_phase}`).\n"
+    f"Repositories available for read-only inspection:\n"
+    f"- LLMCompass (Oracle Provider): {LLMCOMPASS_ROOT}\n"
+    f"- XSAI / llama.cpp (Actual Provider): {XSAI_ROOT}\n\n"
+    f"Audit context packet (metrics, checklist, ledger, attached probes, iteration diff):\n"
+    f"```json\n{json.dumps(ctx, indent=2, ensure_ascii=False)}\n```\n\n"
+    f"Instructions:\n"
+    f"1. Follow every item in `guide.checklist` using real source files and evidence.\n"
+    f"2. If required sub-stage profiles (SW) or PMU/RTL counters (HW) are missing, set status='BLOCKED_ON_DATA' "
+    f"and populate `probe_request` with exact provider ('LLMCompass' or 'XSAI'), requested_fields, and suggested_commands.\n"
+    f"3. Otherwise set status='DONE', quantify the gap in cycles, and list concrete findings (including any model alignment fixes).\n"
+    f"4. Return your result strictly matching the required JSON schema."
+)
 
-    phase(f"Stage 3{stage}: {STAGE_ROLES[stage]}")
-    ctx_json = run_cli("audit-context", "--run-id", run_id, "--target", target, "--stage", stage)
-    ctx = json.loads(ctx_json)
-    schema = ctx["expected_output_schema"]
+result = await agent(
+    prompt=prompt,
+    schema=schema,
+    role=f"{PHASE_ROLES[active_phase]} [{target}]",
+    type_name="research",
+)
 
-    prompt = (
-        f"You are the {STAGE_ROLES[stage]} in DiffPerf-Workflow.\n"
-        f"Target: `{target}` in run `{run_id}` (Stage 3{stage}).\n"
-        f"Repositories available for read-only inspection:\n"
-        f"- LLMCompass (Oracle Provider): {LLMCOMPASS_ROOT}\n"
-        f"- XSAI / llama.cpp (Actual Provider): {XSAI_ROOT}\n\n"
-        f"Audit context packet (metrics, checklist, prior ledger, attached probes):\n"
-        f"```json\n{json.dumps(ctx, indent=2, ensure_ascii=False)}\n```\n\n"
-        f"Instructions:\n"
-        f"1. Follow every item in `guide.checklist` using real source files and evidence.\n"
-        f"2. If required sub-stage profiles or hardware counters are missing, set status='BLOCKED_ON_DATA' "
-        f"and populate `probe_request` with exact provider ('LLMCompass' or 'XSAI'), requested_fields, and suggested_commands.\n"
-        f"3. Otherwise set status='DONE', quantify the gap attributable to this stage in cycles, and list concrete findings.\n"
-        f"4. Return your result strictly matching the required JSON schema."
-    )
+res_path = os.path.join(active_dir, f"phase_{active_phase}_{target}_result.json")
+with open(res_path, "w", encoding="utf-8") as f:
+    json.dump(result, f, indent=2, ensure_ascii=False)
 
-    result = await agent(
-        prompt=prompt,
-        schema=schema,
-        role=f"{STAGE_ROLES[stage]} [{target}]",
-        type_name="research",
-    )
-    summary["stages"][stage] = result
+out = run_cli(
+    "record", "--run-id", run_id, "--target", target, "--stage", active_phase, "--result", res_path
+)
+log(out.strip())
 
-    res_path = os.path.join(active_dir, f"stage_{stage}_{target}_result.json")
-    with open(res_path, "w", encoding="utf-8") as f:
-        json.dump(result, f, indent=2, ensure_ascii=False)
-
-    out = run_cli(
-        "record", "--run-id", run_id, "--target", target, "--stage", stage, "--result", res_path
-    )
-    log(out.strip())
-
-    if result.get("status") == "BLOCKED_ON_DATA":
-        log(f"Stage 3{stage} blocked on missing data for '{target}'. Stopping waterfall.")
-        break
-
-    # Check if residual gap has converged
-    with open(os.path.join(run_dir, "ledger.json"), "r", encoding="utf-8") as f:
-        ledger = json.load(f)
-    entry = ledger["targets"][target]
-    cal_oracle = max(1, entry["calibrated_oracle_cycles"])
-    remaining = max(0, entry["waterfall"]["residual_cycles"])
-    if (cal_oracle + remaining) / cal_oracle <= stop_ratio:
-        log(f"Residual gap converged (<= {stop_ratio}x) after Stage 3{stage}. Stopping waterfall.")
-        break
-
-phase("Generate Final Report")
+phase("Generate Concise Report")
 rep_out = run_cli("report", "--run-id", run_id)
 log(rep_out.strip())
-print(json.dumps(summary, indent=2, ensure_ascii=False))
+print(json.dumps({"run_id": run_id, "target": target, "phase": active_phase, "result": result}, indent=2, ensure_ascii=False))

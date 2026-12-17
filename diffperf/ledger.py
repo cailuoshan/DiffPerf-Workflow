@@ -133,6 +133,14 @@ def ensure_target_entry(
     return targets[target_id]
 
 
+def _normalize_stage_key(stage: str) -> str:
+    s = stage.upper()
+    aliases = {"MODEL": "A", "SW": "B", "HW": "C", "A": "A", "B": "B", "C": "C"}
+    if s not in aliases:
+        raise ValueError(f"Invalid stage/phase '{stage}'. Must be 'SW', 'HW', 'MODEL', 'A', 'B', or 'C'.")
+    return aliases[s]
+
+
 def record_stage_result(
     run_dir: str,
     target_id: str,
@@ -140,24 +148,12 @@ def record_stage_result(
     result: Dict[str, Any],
     force: bool = False,
 ) -> Dict[str, Any]:
-    """Record a Stage A/B/C audit result into ledger.json while enforcing waterfall order."""
-    stage_u = stage.upper()
-    if stage_u not in ("A", "B", "C"):
-        raise ValueError(f"Invalid stage '{stage}'. Must be 'A', 'B', or 'C'.")
+    """Record a SW/HW/Model attribution result into ledger.json (supports flexible SW <-> HW co-design order)."""
+    stage_u = _normalize_stage_key(stage)
 
     ranking = _load_json(os.path.join(active_iter_dir(run_dir), "ranking.json"))
     ledger = load_or_init_ledger(run_dir, ranking)
     entry = ensure_target_entry(ledger, ranking, target_id)
-
-    if not force:
-        if stage_u == "B" and (entry["stages"]["A"] is None or entry["stages"]["A"].get("status") != "DONE"):
-            raise ValueError(
-                f"Cannot record Stage B for '{target_id}' before Stage A is DONE."
-            )
-        if stage_u == "C" and (entry["stages"]["B"] is None or entry["stages"]["B"].get("status") != "DONE"):
-            raise ValueError(
-                f"Cannot record Stage C for '{target_id}' before Stage B is DONE."
-            )
 
     status = result.get("status", "DONE")
     entry["stages"][stage_u] = dict(result)
@@ -321,7 +317,7 @@ def generate_report_md(
     out_path: Optional[str] = None,
     include_evolution: bool = True,
 ) -> str:
-    """Generate a concise, traceable Markdown report covering S1, S2, S3A-C, Probes, and Iteration Evolution."""
+    """Generate a concise, traceable Markdown report covering S1, S2, Step 3 SW/HW Co-Design, Probes, and Iteration Evolution."""
     data_dir = active_iter_dir(run_dir)
     snapshot = _load_json(os.path.join(data_dir, "snapshot.json"))
     ranking = _load_json(os.path.join(data_dir, "ranking.json"))
@@ -527,11 +523,21 @@ def generate_report_md(
             f"{item['async_e2e_gain_pct']:.1f}% | {cp} |"
         )
 
-    # Section 3: Step 3 Attribution Waterfall & Compact Conclusions
-    lines.extend(["", "## 3. Step 3: Attribution Conclusions (3A → 3B → 3C)"])
+    # Section 3: Step 3 SW <-> HW Co-Design Attribution
+    lines.extend(["", "## 3. Step 3: SW ↔ HW Co-Design Attribution"])
+    loop_state_path = os.path.join(run_dir, "loop_state.json")
+    if os.path.exists(loop_state_path):
+        ls = _load_json(loop_state_path)
+        ph = f"{ls['phase']}/{ls.get('hw_subphase', 'fast')}" if ls.get("phase") == "HW" else ls.get("phase", "SW")
+        acc_cnt = sum(1 for t in ls.get("trials", []) if t.get("status") == "ACCEPTED")
+        lines.append(
+            f"- **Co-Design Loop**: active=`{ls.get('active_target')}` | phase=`{ph}` | "
+            f"rounds=`{ls.get('completed_rounds', 0)}` (re-rank every `{ls.get('constraints', {}).get('rerank_every_rounds', 2)}`) | "
+            f"trials=`{len(ls.get('trials', []))}` (`{acc_cnt}` accepted)."
+        )
     targets = ledger.get("targets", {})
     if not targets:
-        lines.append("_No Stage 3A/3B/3C audits recorded yet._")
+        lines.append("_No SW/HW co-design audits recorded yet._")
     else:
         lines.extend(
             [
