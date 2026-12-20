@@ -16,7 +16,8 @@ description: >-
 
 1. **Deterministic math in Python, semantic reasoning in Agents**: Always use `python -m diffperf` for ingestion, DAG What-If ranking, ledger updates, and cross-run diffs. Never compute cycle sums or critical-path makespans by hand.
 2. **SW ↔ HW Alternating Co-Design Loop (Step 3)**:
-   - Instead of a rigid one-way waterfall, each target operator alternates between **SW Phase** (sub-stage profile + `sw_opt` + `model_sw_align`) and **HW Phase** (*Fast Path*: PMU/RTL counters + `model_hw_align` + What-If; *Slow Path*, approval-gated: `hw_opt` RTL change, then return to **SW Phase**).
+   - Instead of a rigid one-way waterfall, each target operator alternates between **SW Phase** (sub-stage profile + `sw_opt` + `model_sw_align`) and **HW Phase** (*Fast Path*: gap reconciliation + paired RTL/model dynamic evidence + `model_hw_align` + What-If; *Slow Path*, approval-gated: `hw_opt` RTL change, then return to **SW Phase**).
+   - **HW Fixed-Architecture & Bandwidth Rule** (see [`HW_EVIDENCE.md`](HW_EVIDENCE.md)): Keep architecture parameters (cache capacity, bank counts, PE geometry, bus widths, peak BW) fixed; align Oracle to build evidence first (`model_hw_align`, zero measured speedup). Exclude standalone capacity/peak-BW microbenchmarks and architecture sweeps; measure workload L3 CHI / DRAM effective BW (`bytes / cycles`, same direction & clock domain) without overwriting Oracle peak BW.
    - **Two-Level Exit Conditions**:
      - *Phase switch (`SW ↔ HW`)*: phase trial/time budget exhausted (`--phase-max-trials` / `--phase-max-hours`) or `phase_no_gain_streak >= --max-no-gain-streak`.
      - *Target exit*: target converged (`< --gap-pct`), dual-phase zero progress in a full `SW+HW` round, or fixed-round global re-rank (`--rerank-every-rounds`, e.g., every 2 rounds) shifts to a new global Top-1.
@@ -45,7 +46,7 @@ Choose by user prompt:
   - `adapt-xsai-log` (or `adapt-csv`) -> `ingest` -> `rank` -> `loop init` -> `SW <-> HW co-design` -> `report`.
 - **Add an Iteration to an Existing Run** (in-place `iter_002_<tag>` inside `runs/<existing_id>/`):
   - `python3 -m diffperf iterate --run-id <existing_id> [--log <new.log> | --actual <json>] [--oracle <json>] --kind <probe|model_cal|sw_opt|uarch_opt> --tag <tag> --note "<summary>" [--applied "<prior recommendation implemented>"] [--focus-target <target_id>] [--fulfill <probe_id>]`.
-  - Automatically computes `diff_from_prev.json` (with `applied_changes`, `focus_targets`, and `category_diffs` + `family_diffs`), carries forward valid model-alignment findings (unless `model_cal`), invalidates only shifted targets' SW/HW optimization stages, auto-fulfills probes if specified, and refreshes `report.md` (**reporting `0.1 Optimization Impact` before the new round's S1–S4 data and recommendations**).
+  - Automatically computes `diff_from_prev.json` (with `applied_changes`, `focus_targets`, and `category_diffs` + `family_diffs`), carries forward valid model-alignment findings (unless `model_cal`), invalidates dynamic HW reviews on iteration changes and shifted SW/HW stages as applicable, auto-fulfills probes if specified, and refreshes `report.md` (**reporting `0.1 Optimization Impact` before the new round's S1–S4 data and recommendations**).
 - **Merge Two Existing Runs into One Iterative Run**:
   - `python3 -m diffperf merge-iter --base <run_v1> --curr <run_v2> --into <unified_id>`
 
@@ -130,9 +131,12 @@ DiffPerf separates the **generic SW ↔ HW co-design loop** (`diffperf/opt_loop.
      ```bash
      python3 -m diffperf loop next-phase --run-id <run_id> --note "SW phase converged; entering HW fast path"
      ```
-   - **HW Phase (Fast Path → optional Slow Path)**:
-     - *Fast Path (automated)*: collect PMU/RTL counters, run `model_hw_align --oracle <new.json>`, and estimate What-If E2E gain.
-     - *Slow Path (approval-gated)*: only if What-If proves significant E2E gain and human approves, unlock via `diffperf loop next-phase --run-id <run_id> --approve-hw` and run `--action-type hw_opt`.
+   - **HW Phase (Fast Path → optional Slow Path)** — full contract in [`HW_EVIDENCE.md`](HW_EVIDENCE.md):
+     - *Fast Path (automated)*:
+       1. Run `audit-context --stage HW`, reconcile `gap_review` (signed `Actual - Serial Oracle`, never apportion family counters to nodes), and rule out model/SW/overlap explanations.
+       2. Generate paired probe specs (`hw-evidence --plan "<hypothesis>"`), import paired disjoint RTL + model window exports (`hw-evidence --rtl ... --model ...`), and verify 4-level joint events (`demand >= blocked >= actionable >= exposed`).
+       3. Submit `record --stage HW` with `boundary_alignment`, `model_sw_review`, `unexplained`, `hypotheses` (or `[]` if observation-only), and—only when dynamically verified—a single finding bound to `evidence_id` with `verification_evidence` and `alternative_review`.
+     - *Slow Path (approval-gated)*: only when a current `REVIEWABLE` What-If predicts positive E2E savings `<= opportunity_ceiling` meeting `min_gain_pct` and human approves, unlock via `diffperf loop next-phase --run-id <run_id> --approve-hw` and run `--action-type hw_opt`.
    - **Switch HW → SW (completes 1 full round)**: `python3 -m diffperf loop next-phase --run-id <run_id> --note "Returning to SW phase"`.
    - **Fixed-Round Global Re-Rank**: after every `--rerank-every-rounds` full rounds (or on target convergence / dual-phase zero progress), run `python3 -m diffperf loop switch-target --run-id <run_id>` if a new global Top-1 target emerged.
 

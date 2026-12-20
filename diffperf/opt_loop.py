@@ -32,6 +32,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from diffperf.audit_guides import CO_DESIGN_PHASE_GUIDES
+from diffperf.hw_evidence import checked_review
 from diffperf.ledger import active_iter_dir, iterate_run
 
 
@@ -355,7 +356,12 @@ def check_loop_status(
         else:
             if hw_sub == "fast":
                 if phase_exhausted:
-                    recommended_action = "SWITCH_TO_SW_OR_APPROVE_HW_SLOW"
+                    try:
+                        _hw_gate(run_dir, target_id, c)
+                    except (ValueError, OSError):
+                        recommended_action = "COLLECT_HW_EVIDENCE_OR_SWITCH_TO_SW"
+                    else:
+                        recommended_action = "SWITCH_TO_SW_OR_APPROVE_HW_SLOW"
                 else:
                     recommended_action = "CONTINUE_HW_FAST"
             else:
@@ -399,6 +405,17 @@ def check_loop_status(
     }
 
 
+def _hw_gate(run_dir: str, target: str, constraints: Dict[str, Any]) -> Dict[str, Any]:
+    ledger = _load_json(os.path.join(run_dir, "ledger.json"))
+    review = ledger["targets"].get(target, {}).get("stages", {}).get("C") or {}
+    if not review.get("dynamic_evidence"):
+        raise ValueError("Record a verified HW review before approval")
+    evidence = checked_review(active_iter_dir(run_dir), target, review, approve=True)
+    if evidence["predicted_pct"] < constraints["min_gain_pct"]:
+        raise ValueError("Predicted E2E gain below configured threshold")
+    return evidence
+
+
 def advance_phase(
     run_dir: str,
     note: str = "",
@@ -429,7 +446,10 @@ def advance_phase(
         rp["phase_no_gain_streak"] = 0
         rp["phase_started_ts"] = ts
         rp["hw_rtl_approved"] = False
-    elif prev_phase == "HW" and prev_sub == "fast" and approve_hw_slow:
+    elif prev_phase == "HW" and approve_hw_slow:
+        # Unlock HW/slow (or refresh approval after replacing evidence without resetting budgets).
+        event["evidence_id"] = _hw_gate(run_dir, state["active_target"], c)["evidence_id"]
+        rp["approved_evidence_id"] = event["evidence_id"]
         state["hw_subphase"] = "slow"
         rp["hw_rtl_approved"] = True
         rp["hw_fast_note"] = note
@@ -574,6 +594,13 @@ def run_trial_step(
                 "Run `diffperf loop next-phase --run-id <id> --approve-hw` after HW fast-path What-If."
             )
 
+        if state["phase"] != "HW" or eff_target != state["active_target"]:
+            raise PermissionError("hw_opt must use the active HW target")
+        ev = _hw_gate(run_dir, eff_target, c)
+        evidence_id, predicted = ev["evidence_id"], ev["predicted_saving"]
+        if c["require_hw_approval"] and rp.get("approved_evidence_id") != evidence_id:
+            raise PermissionError("Evidence changed; renew HW approval")
+
     trial_idx = len(state["trials"]) + 1
     safe_tag = (tag or f"{eff_target}_{action_type}_t{trial_idx}").replace(" ", "_")
     trial_id = f"trial_{trial_idx:03d}_{safe_tag}"
@@ -654,6 +681,8 @@ def run_trial_step(
         "detail": "",
     }
 
+    if action_type == "hw_opt":
+        record["evidence_id"] = evidence_id
     # 1. Build & functional correctness verification
     ver = executor.build_and_verify(trial_id, trial_dir)
     record["verify"] = ver
@@ -721,6 +750,9 @@ def run_trial_step(
     else:
         rp["hw_trials"] += 1
 
+    if action_type == "hw_opt":
+        record.update(predicted_saving=predicted, measured_saving=old_e2e-new_e2e,
+                      prediction_error=old_e2e-new_e2e-predicted)
     min_gain = c["min_gain_pct"]
     if new_e2e < old_e2e and gain_pct >= min_gain:
         commit_msg = f"[DiffPerf][{eff_target}][{action_type}] {summary} (E2E {gain_pct:+.2f}%)"

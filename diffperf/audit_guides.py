@@ -2,6 +2,23 @@
 
 from typing import Any, Dict, List
 
+from diffperf.hw_evidence import EVIDENCE, reconcile
+
+GAP_REVIEW = (
+    "Reconcile signed Actual - Serial Oracle across matched nodes, calls, work, timing boundaries, and overlap; never sum nested counters or apportion family profiles to nodes.",
+    "Check model omissions, software mapping/reuse, and instrumentation effects against source/history before proposing HW mechanisms.",
+    "Collect paired disjoint RTL + model windows per `dynamic_plan` (`hw-evidence`), quantifying 4-level joint cycles (`demand >= blocked >= actionable >= exposed`); never infer joint events from marginal counts.",
+    "Propose one falsifiable mechanism per anomaly with alternatives and rejection criteria (or `hypotheses=[]` for boundary-only probes); require verified evidence before findings or What-If.",
+)
+
+FIXED_ARCHITECTURE = (
+    "Match Oracle to deployed build evidence first (`model_hw_align`, zero measured speedup); keep capacity, bank counts, PE geometry, bus widths, and peak BW fixed (no capacity/peak-BW microbenchmarks or resizing)."
+)
+
+WORKLOAD_BANDWIDTH = (
+    "When relevant, measure workload L3 CHI / DRAM effective BW (`bytes / cycles`, same interface/direction/clock domain) alongside demand, queues, stalls, and compute utilization; never overwrite Oracle peak BW."
+)
+
 
 STAGE_CHECKLISTS: Dict[str, Dict[str, Any]] = {
     "A": {
@@ -12,7 +29,8 @@ STAGE_CHECKLISTS: Dict[str, Dict[str, Any]] = {
         ),
         "primary_provider": "LLMCompass",
         "checklist": [
-            "Hardware config alignment: PE array, MatrixReg size, L1D/L2/L3 capacity & bandwidth, and platform dram_bpc.",
+            FIXED_ARCHITECTURE,
+            "Hardware config alignment: PE array, MatrixReg size, L1D/L2/L3 capacity & peak bandwidth, and platform dram_bpc.",
             "ISA / dtype capability alignment: does hardware actually support the modeled op (e.g., per-block Q8 accumulate, native vfexp2, zero-cost q8_0 unpack, sin/cos compute)?",
             "Unavoidable format & conversion passes: 2-pass dynamic quantization (absmax scan + scale/narrowing cvt), multi-step f32->i16->i8 or f16->f32->bf16.",
             "Coherence & sync constraints: L1D<->L2 fence flush, MSC vs vector memory deadlock serialization, shared L2 port/bank contention.",
@@ -37,16 +55,19 @@ STAGE_CHECKLISTS: Dict[str, Dict[str, Any]] = {
     "C": {
         "name": "HW Phase: XSAI Microarchitecture Bottleneck Audit",
         "goal": (
-            "After model calibration and software gap isolation, attribute remaining residual gap "
+            "After model calibration and software gap isolation, test whether evidence supports attribution of a residual gap "
             "(delta_uarch_cycles) to specific XSAI microarchitectural units using hardware counters."
         ),
         "primary_provider": "XSAI",
         "checklist": [
+            FIXED_ARCHITECTURE,
+            *GAP_REVIEW,
+            WORKLOAD_BANDWIDTH,
             "Compute engine utilization: MatrixTE issue efficiency, PE pipeline bubbles, VPU issue width & structural hazards.",
-            "On-chip memory & interconnect: L1D miss/bank conflicts, L2 port/bank contention (VPU vs CUTE), L3 CHI effective bandwidth & latency.",
+            "On-chip memory & interconnect: L1D miss/bank conflicts, L2 port/bank contention (VPU vs CUTE), L3 CHI queueing and latency.",
             "Control & sync stalls: CUTE macro-op FIFO depth (4-entry), mrelease/macquire wait cycles, MSC deadlock avoidance stalls.",
-            "Off-chip memory subsystem: DRAM controller effective bandwidth, row-buffer hit rate, prefetcher behavior.",
-            "Evidence gate: if hardware PMU / RTL counters are missing, emit a ProbeRequest listing exact counters and falsifiable hypotheses.",
+            "Off-chip memory subsystem: DRAM controller stalls, row-buffer hit rate, prefetcher behavior.",
+            "Evidence gate: if hardware PMU / RTL counters are missing, emit a ProbeRequest listing only the missing evidence for this gap.",
         ],
     },
 }
@@ -71,20 +92,23 @@ CO_DESIGN_PHASE_GUIDES: Dict[str, Dict[str, Any]] = {
     "HW": {
         "name": "Step 3 (HW Phase): Fast-Path uArch Diagnosis & Slow-Path RTL Co-Design",
         "goal": (
-            "Fast path (automated): collect PMU/RTL counters, perform Model-HW alignment "
+            "Fast path (automated): verify architecture, reconcile Actual and Oracle, test alternatives, collect targeted PMU/RTL counters, perform Model-HW alignment "
             "(model_hw_align), and run LLMCompass What-If gain estimation. "
             "Slow path (approval-gated): if What-If proves significant E2E gain, apply RTL "
             "microarchitecture optimization (hw_opt) and return to SW Phase to exploit new HW."
         ),
         "allowed_actions": ["probe_hw", "model_hw_align", "hw_whatif", "hw_opt"],
         "subphases": {
-            "fast": "Automated: collect PMU/RTL counters + calibrate LLMCompass HW params + What-If E2E evaluation.",
+            "fast": "Automated: align fixed configuration + explain gaps + targeted counters + implementation What-If.",
             "slow": "Approval-gated: modify XSAI RTL & rebuild Palladium image, then return to SW Phase.",
         },
         "checklist": [
-            "Hardware counter gate: if PMU / RTL counters are missing, emit ProbeRequest (XSAI) with falsifiable hypotheses.",
-            "Model-HW alignment (model_hw_align): calibrate effective L2/L3/DRAM bandwidth, PE bubbles, FIFO depth stalls, or sync overhead in LLMCompass.",
-            "What-If gate: quantify predicted E2E speedup of proposed uArch change before requesting slow-path RTL approval.",
+            FIXED_ARCHITECTURE,
+            *GAP_REVIEW,
+            WORKLOAD_BANDWIDTH,
+            "Hardware counter gate: if PMU / RTL counters are missing, emit ProbeRequest (XSAI) for missing boundaries or a discriminating test.",
+            "Model-HW alignment (model_hw_align): calibrate measured arbitration stalls, PE bubbles, FIFO backpressure or sync overhead in LLMCompass.",
+            "What-If gate: verify unchanged architecture parameters and quantify predicted E2E speedup of proposed uArch change before requesting slow-path RTL approval.",
             "Slow-path RTL optimization (hw_opt): only execute after human approval; once validated, switch back to SW Phase.",
         ],
     },
@@ -151,7 +175,8 @@ STAGE_RESULT_SCHEMAS: Dict[str, Dict[str, Any]] = {
     },
     "C": {
         "type": "object",
-        "required": ["status", "delta_uarch_cycles", "findings", "next_action"],
+        "required": ["status", "delta_uarch_cycles", "findings", "next_action",
+                     "boundary_alignment", "model_sw_review", "unexplained", "hypotheses"],
         "properties": {
             "status": {"type": "string", "enum": ["DONE", "BLOCKED_ON_DATA"]},
             "conclusion_summary": {"type": "string"},
@@ -159,6 +184,15 @@ STAGE_RESULT_SCHEMAS: Dict[str, Dict[str, Any]] = {
                 "type": "string",
                 "enum": ["PROCEED_NEXT_STAGE", "BLOCKED_ON_DATA", "CONVERGED_SKIP_NEXT"],
             },
+            "boundary_alignment": {"type": "string"},
+            "model_sw_review": {"type": "string"},
+            "unexplained": {"type": "string"},
+            "evidence_id": {"type": "string"},
+            "alternative_review": {"type": "string"},
+            "verification_evidence": {"type": "string"},
+            "hypotheses": {"type": "array", "items": {
+                "type": "object", "required": list(EVIDENCE),
+                "properties": {k: {"type": "string", "minLength": 1} for k in EVIDENCE}}},
             "delta_uarch_cycles": {"type": "integer", "minimum": 0},
             "findings": {
                 "type": "array",
@@ -173,6 +207,7 @@ STAGE_RESULT_SCHEMAS: Dict[str, Dict[str, Any]] = {
                     },
                 },
             },
+            "probe_requests": {"type": "array", "items": {"type": "object"}},
             "probe_request": {"type": "object"},
             "next_action": {"type": "string"},
         },
@@ -188,6 +223,7 @@ def build_audit_context(
     stage: str,
     attached_probes: List[Dict[str, Any]],
     iteration_context: Dict[str, Any] = None,
+    actual_records=(), oracle_nodes=(),
 ) -> Dict[str, Any]:
     """Assemble a self-contained JSON context packet for SW/HW Co-Design Auditor Agents."""
     stage_u = stage.upper()
@@ -227,6 +263,8 @@ def build_audit_context(
         "expected_output_schema": schema,
         "target_ranking_summary": target_rank,
         "member_node_details": member_details,
+        **({"gap_review": reconcile(member_details, snapshot_dict.get("actual_metadata", {}).get("ame_profile"),
+                                    actual_records, oracle_nodes)} if stage_u in ("HW", "C") else {}),
         "current_ledger_entry": ledger_entry,
         "attached_probes": attached_probes,
         "iteration_context": iteration_context or {},

@@ -14,9 +14,13 @@ When evaluating workloads (e.g., `llama.cpp` running `Qwen3-0.6B` prefill/decode
 | :--- | :---: | :--- | :--- |
 | `SW_OPTIMIZATION_GAP` | **SW Phase** | Suboptimal kernel implementation, mapping, tiling, packing, or vectorization in software | Optimize `llama.cpp` / runtime kernels (`sw_opt`) to lower `Actual` |
 | `MODEL_ALIGNMENT_GAP` | **SW & HW Phases** | Architectural/ISA/format or hardware-resource costs underestimated/omitted by the oracle | Calibrate `LLMCompass` iteratively (`model_sw_align` / `model_hw_align`) |
-| `UARCH_BOTTLENECK_GAP` | **HW Phase** | Microarchitectural contention or stalls (ports, banks, FIFO, DRAM) limiting performance | Fast path: PMU/RTL counters + What-If; Slow path (approval-gated): XSAI RTL optimization (`hw_opt`), then return to SW Phase |
+| `UARCH_BOTTLENECK_GAP` | **HW Phase** | Microarchitectural contention or stalls (ports, banks, FIFO, DRAM) limiting performance | Fast path: reconcile gaps, test alternatives, target counters, evaluate What-If; Slow path (approval-gated): XSAI RTL optimization (`hw_opt`), then return to SW Phase |
 
 **Core principle:** *Alternate **SW ↔ HW Co-Design** per operator with evidence-driven model calibration, two-level exit conditions, and fixed-round global re-ranking.*
+
+- **HW Guardrails & Dynamic Evidence** (see [`HW_EVIDENCE.md`](HW_EVIDENCE.md)):
+  - **Fixed architecture**: Treat cache capacity, bank counts, PE geometry, bus widths, and peak bandwidth as fixed design inputs; match Oracle to build evidence first (`model_hw_align`) and exclude capacity probes, peak-BW microbenchmarks, or resource resizing.
+  - **Paired dynamic gate**: Run `audit-context --stage HW` (`gap_review`), plan/import paired RTL + model window exports via `hw-evidence`, and require a snapshot-bound `REVIEWABLE` `evidence_id` before unlocking `hw_opt`.
 
 ### Hybrid Architecture: Deterministic Engine + Pluggable Executors + Agent Orchestration
 
@@ -121,3 +125,17 @@ python3 -m unittest discover -s tests -v
 
 - [`DESIGN.md`](DESIGN.md) — Full methodology, DAG What-If formulation, SW ↔ HW co-design loop, and decoupled executor architecture.
 - [`SKILL.md`](SKILL.md) — Agent operational rules, unified iterative layout, co-design commands, and XSAI AME optimization guardrails.
+- [`HW_EVIDENCE.md`](HW_EVIDENCE.md) — Step 3 HW fixed-architecture guardrails, paired RTL/model dynamic evidence contract, and RTL approval gating.
+
+### Building a Z1 RTL Candidate
+
+Load the `xsai-env` toolchain and run from the workflow root (use a new remote directory per candidate so the baseline Z1 build stays intact for controls):
+
+```bash
+python3 -m executors.xsai_pldm_rtl /nfs/home/USER/XSAI-TAG runs/CASE/trials/TAG/rtl
+# Resume monitoring after a disconnect:
+python3 -m executors.xsai_pldm_rtl /nfs/home/USER/XSAI-TAG runs/CASE/trials/TAG/rtl --resume
+```
+
+- **Build flow**: Runs local `sim-verilog`, archives the XSAI tree (including hidden files & symlinks), transfers via SFTP with SHA-256 verification, and starts remote `pldm-build` (full log stays on Z1; local dir keeps manifest + tail log). Use a clean local tree and regenerate `SimTop` after flag changes.
+- **OptLoop integration**: Select `executors/xsai_pldm_rtl.py:XsaiRtlExecutor` with the Z1 config and XSAI hardware repo. Set `ggml_ame_log=0` to keep profile counters without verbose logging. Reuse the same NEMU-verified binary across baseline and candidate RTL directories for paired measurements.

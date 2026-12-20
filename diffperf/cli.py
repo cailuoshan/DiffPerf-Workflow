@@ -7,6 +7,7 @@ import sys
 from typing import Any, Dict
 
 from diffperf.adapters import adapt_compare_csv, adapt_xsai_log
+from diffperf import hw_evidence
 from diffperf.audit_guides import build_audit_context
 from diffperf.ingest import align_snapshots
 from diffperf.ledger import (
@@ -178,6 +179,38 @@ def cmd_rank(args: argparse.Namespace) -> None:
     print(f"[OK] Saved report  -> {report_path}")
 
 
+def cmd_hw_evidence(args: argparse.Namespace) -> None:
+    rdir = _run_dir(args.runs_root, args.run_id)
+    idir = active_iter_dir(rdir)
+    if args.plan:
+        if args.rtl or args.model:
+            raise ValueError("Plan separately from import")
+        print(json.dumps(hw_evidence.probe_specs(idir, args.target, args.plan), indent=2, ensure_ascii=False))
+        return
+
+    packet: Dict[str, Any] = {}
+    for side, provider in (("rtl", "XSAI"), ("model", "LLMCompass")):
+        src = getattr(args, side)
+        if not src:
+            continue
+        if src.startswith("@"):
+            pid = src[1:]
+            matches = [
+                p for p in get_attached_probes(rdir, args.target)
+                if p["probe_id"] == pid and p["provider"] == provider
+                and p["stage"].upper() in ("C", "HW") and p["status"] == "FULFILLED"
+                and "result_payload" in p
+            ]
+            if len(matches) != 1:
+                raise ValueError(f"Expected a unique attached {side} probe for this target")
+            packet[side] = matches[0]["result_payload"]
+        else:
+            packet[side] = _load_json(src)
+    if not packet:
+        raise ValueError("Supply --rtl and/or --model")
+    print(json.dumps(hw_evidence.archive(idir, args.target, packet), indent=2, ensure_ascii=False))
+
+
 def cmd_audit_context(args: argparse.Namespace) -> None:
     rdir = _run_dir(args.runs_root, args.run_id)
     idir = active_iter_dir(rdir)
@@ -188,9 +221,23 @@ def cmd_audit_context(args: argparse.Namespace) -> None:
     probes = get_attached_probes(rdir, args.target)
     iter_ctx = load_iteration_context(rdir)
 
+    is_hw = args.stage.upper() in ("HW", "C")
+    sources: Dict[str, Any] = {}
+    if is_hw:
+        for arg, fname, field in (
+            ("actual_records", "actual_snapshot.json", "records"),
+            ("oracle_nodes", "oracle_snapshot.json", "nodes"),
+        ):
+            path = os.path.join(idir, fname)
+            if os.path.isfile(path):
+                sources[arg] = _load_json(path).get(field, [])
+
     ctx = build_audit_context(
-        snapshot, ranking, entry, args.target, args.stage, probes, iteration_context=iter_ctx
+        snapshot, ranking, entry, args.target, args.stage, probes, iteration_context=iter_ctx, **sources
     )
+    if is_hw:
+        ctx["dynamic_plan"] = {**hw_evidence.PLAN, "identity": hw_evidence.identity(idir, args.target)}
+        ctx["dynamic_evidence"] = hw_evidence.current(idir, args.target)
     if args.out:
         _save_json(args.out, ctx)
         print(f"[OK] Wrote audit context -> {args.out}")
@@ -427,6 +474,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--result", required=True)
     p_rec.add_argument("--force", action="store_true")
     p_rec.set_defaults(func=cmd_record)
+
+    p_hw = sub.add_parser("hw-evidence", help="Pair RTL and model window exports for the current target")
+    p_hw.add_argument("--run-id", required=True)
+    p_hw.add_argument("--target", required=True)
+    p_hw.add_argument("--plan", help="Emit paired probe request specs for this hypothesis")
+    p_hw.add_argument("--rtl", help="RTL counter or cycle trace JSON")
+    p_hw.add_argument("--model", help="Model runtime window JSON")
+    p_hw.set_defaults(func=cmd_hw_evidence)
 
     p_preq = sub.add_parser("request-probe", help="Step 3: Create ProbeRequest for LLMCompass or XSAI.")
     p_preq.add_argument("--run-id", required=True)

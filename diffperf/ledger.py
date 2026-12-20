@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from diffperf.schema import ProbeRequest
+from diffperf.hw_evidence import render_hw_review_md, validate_stage_c
 
 
 def _now_iso() -> str:
@@ -155,6 +156,11 @@ def record_stage_result(
     ledger = load_or_init_ledger(run_dir, ranking)
     entry = ensure_target_entry(ledger, ranking, target_id)
 
+    if stage_u == "C":
+        remaining = entry["initial_gap_cycles"] - sum(
+            entry["waterfall"][k] for k in ("delta_model_cycles", "delta_sw_cycles")
+        )
+        result = validate_stage_c(active_iter_dir(run_dir), target_id, result, remaining)
     status = result.get("status", "DONE")
     entry["stages"][stage_u] = dict(result)
     wf = entry["waterfall"]
@@ -590,6 +596,10 @@ def generate_report_md(
                 if last_next:
                     lines.append(f"- **Decision / Next**: {_short_text(last_next, 160)}")
 
+            review = entry.get("stages", {}).get("C") or {}
+            if review.get("review_iteration") == os.path.basename(data_dir):
+                lines.extend(render_hw_review_md(tid, review))
+
     # Section 4: Active Probes (only OPEN probes so report stays concise)
     open_probes = [p for p in ledger.get("probes", []) if p.get("status", "OPEN") != "FULFILLED"]
     if open_probes:
@@ -891,6 +901,12 @@ def iterate_run(
         else:
             entry["calibrated_oracle_cycles"] = new_ora_s + wf["delta_model_cycles"]
 
+        # A new snapshot requires fresh paired evidence, even after calibration or a probe.
+        if (entry["stages"].get("C") or {}).get("dynamic_evidence"):
+            entry["stages"]["C"] = None
+            wf["delta_uarch_cycles"] = 0
+            if entry["status"] == "CLOSED":
+                entry["status"] = "STAGE_C_NEEDS_REAUDIT"
         if actual_changed and kind != "probe" and act_shifted:
             entry["stages"]["B"] = None
             entry["stages"]["C"] = None

@@ -13,7 +13,7 @@
 | **第三类：微架构瓶颈** | `UARCH_BOTTLENECK_GAP` | 在建模已对齐且软件已逼近最优 Mapping 后，XSAI 微架构内部部件限制了性能潜力（如端口/Bank 争用、FIFO 深度、防死锁串行、访存子系统有效带宽/延迟） | 通过 PMU / 仿真器 / RTL 计数器确认瓶颈部件，提出**微架构优化方案** |
 
 **核心原则：软硬件协同迭代（SW ↔ HW Co-Design），边查证据、边校尺子、边做优化。**
-模型未对齐（`MODEL_ALIGNMENT_GAP`）并非只能在事前一次性查清，而是天然分为 **Model-SW 对齐**（融合算子语义、ISA 指令能力、多步格式转换等）与 **Model-HW 对齐**（有效带宽、端口争用、FIFO 深度等），分别融入软件与硬件迭代阶段随实测证据持续校准；同时硬件优化落地后需回到软件层重新释放潜力。
+模型未对齐（`MODEL_ALIGNMENT_GAP`）并非只能在事前一次性查清，而是天然分为 **Model-SW 对齐**（融合算子语义、ISA 指令能力、多步格式转换等）与 **Model-HW 对齐**（依据负载有效带宽和停顿事件校准端口争用、FIFO 背压等实现开销），分别融入软件与硬件迭代阶段随实测证据持续校准；同时硬件优化落地后需回到软件层重新释放潜力。
 
 ---
 
@@ -25,10 +25,10 @@ flowchart TD
     S2["Step 2: E2E 收益驱动的算子优先级排序<br/>(What-If Critical-Path & Kernel-Family Ranking)"]
     subgraph S3["Step 3: 单算子 SW ↔ HW 协同迭代循环"]
         SW["SW 阶段<br/>• 子阶段 Profile (Probe)<br/>• 软件优化 (sw_opt)<br/>• Model-SW 建模对齐 (model_sw_align)"]
-        HWF["HW 快路径 (自动)<br/>• PMU / RTL 计数器 (Probe)<br/>• Model-HW 建模对齐 (model_hw_align)<br/>• LLMCompass What-If 收益评估"]
+        HWF["HW 快路径 (自动)<br/>• 核对并固定架构参数<br/>• 分解差距、核对工作量与边界<br/>• 排查模型与软件原因<br/>• 有针对性地验证硬件假设<br/>• Model-HW 建模对齐 (model_hw_align)<br/>• 利用模型进行优化收益评估"]
         HWS["HW 慢路径 (人工审批门控)<br/>• RTL 微架构修改 (hw_opt)<br/>• 重编镜像后切回 SW 释放新潜力"]
         SW -->|"SW 预算耗尽 / 连续无收益"| HWF
-        HWF -->|"What-If 收益显著且审批通过"| HWS
+        HWF -->|"收益显著且审批通过"| HWS
         HWF -->|"仅校准 / 无需改 RTL"| SW
         HWS -->|"RTL 改动验证完成"| SW
     end
@@ -104,13 +104,19 @@ $$\text{Total\_Gap} = \Delta C_{\text{model}} + \Delta C_{\text{sw}} + \Delta C_
   3. **Model-SW 建模对齐（`model_sw_align`）**：当发现 LLMCompass 忽略了 ISA/格式必然开销（如无原生 `vfexp2`、无 `Zvfbfmin` 导致的多步 `q8_0→bf16`/`f32→bf16`、`fp32→i16→i8` 二次窄化、融合因果 FlashAttention 与稠密非融合差异、L1D↔L2 `fence` 流量）时，直接校准 LLMCompass 并以 `--oracle` 原地迭代更新 `Calibrated Oracle`。
 
 #### 3.2 HW 阶段（Two-Step Hardware Co-Design：快路径 + 慢路径）
+
+> **边界约束（详见 [`HW_EVIDENCE.md`](HW_EVIDENCE.md)）**：
+> - **架构参数固定**：核数、PE 规模、缓存容量、Bank 数、位宽与标称带宽以目标镜像构建记录为准，排除容量探测、峰值微基准、架构扫参与资源扩容；若 Oracle 配置有误，先用 `model_hw_align` 校准（不计入实测收益）。
+> - **负载有效带宽**：允许采集目标负载下 L3 CHI / DRAM 有效带宽（同窗口同方向同域 `bytes / cycles`），须结合需求、队列与停顿综合归因，禁止用实测吞吐覆盖 Oracle 峰值带宽。
+
 当 SW 阶段达到单阶段预算或连续无收益后，切入 HW 阶段；针对软件（小时级）与 RTL（天/周级）迭代成本的不对称性，拆分为两步：
 * **快路径（`HW/fast`，可自动执行）**：
-  1. **硬件计数器门控（`probe_hw`）**：若缺少底层微架构证据，输出需采集的具体 PMU / RTL 计数器与可证伪假设表（计算阵列发射率、PE 气泡、L1D/L2 Bank 争用、L3 CHI 有效带宽、CUTE 宏指令 FIFO 阻塞、`mrelease/macquire` 同步停顿、DRAM 有效带宽）。
-  2. **Model-HW 建模对齐（`model_hw_align`）**：依据计数器校准 LLMCompass 硬件配置与有效带宽/延迟参数（如 `dram_bpc`、共享端口仲裁）。
-  3. **What-If 收益评估（`hw_whatif`）**：在 LLMCompass 上反事实评估候选微架构改动的预期 E2E 收益，判断是否值得进入慢路径。
+  1. **架构核对 & 差距对账**：先固定架构配置，再运行 `audit-context --stage HW` 核查 `gap_review`（`Actual - Serial Oracle` 有符号差额，不摊派 family 计数器、不叠加嵌套项）。
+  2. **排异 & 可证伪假设**：在 `boundary_alignment` / `model_sw_review` / `unexplained` 中排查模型省略、软件映射与观测扰动；仅对明确异常提出单个可证伪假设，否则留空 `hypotheses` 并只申请边界探针。
+  3. **双侧动态验证（`hw-evidence`）**：按 [`HW_EVIDENCE.md`](HW_EVIDENCE.md) 采集配对的 RTL 与模型互斥窗口，量化四层联合事件（`demand >= blocked >= actionable >= exposed`）得到 `opportunity_ceiling`，绑定 `evidence_id`。缺数据标记 `BLOCKED_ON_DATA`，未经验证不写入 `findings` 或 `delta_uarch_cycles`。
+  4. **校准与反事实评估**：用 `model_hw_align` 校准已验证的实现开销，在固定资源约束下以实测 E2E 为基线执行 `hw_whatif`（预测净节省须为正且 `<= opportunity_ceiling`），达到 `REVIEWABLE` 与阈值后进入审批。
 * **慢路径（`HW/slow`，默认人工审批门控）**：
-  * 仅当快路径证明某微架构改动具备显著 E2E 收益、且经人工审批（`diffperf loop next-phase --approve-hw`）后，才执行 `hw_opt` 修改 RTL 并重编镜像；验证通过后**切回 SW 阶段**，在软件侧重新调整 tiling/流水线以充分释放新硬件潜力。
+  * 仅当快路径产出有效的 `REVIEWABLE` 证据且经人工审批（`diffperf loop next-phase --approve-hw`）后，才执行 `hw_opt` 修改 RTL 并重编镜像；复测记录预测误差后**切回 SW 阶段**，在软件侧重新释放新硬件潜力。
 
 #### 3.3 两级退出条件与固定轮数全局重排
 1. **阶段切换条件（`SW ↔ HW`）**：单阶段试次达 `--phase-max-trials`、时长达 `--phase-max-hours`，**或**连续无收益次数达 `--max-no-gain-streak`（如 2 次）。
