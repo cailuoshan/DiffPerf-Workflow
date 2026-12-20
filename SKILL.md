@@ -134,7 +134,7 @@ DiffPerf separates the **generic SW ↔ HW co-design loop** (`diffperf/opt_loop.
    - **HW Phase (Fast Path → optional Slow Path)** — full contract in [`HW_EVIDENCE.md`](HW_EVIDENCE.md):
      - *Fast Path (automated)*:
        1. Run `audit-context --stage HW`, reconcile `gap_review` (signed `Actual - Serial Oracle`, never apportion family counters to nodes), and rule out model/SW/overlap explanations.
-       2. Generate paired probe specs (`hw-evidence --plan "<hypothesis>"`), import paired disjoint RTL + model window exports (`hw-evidence --rtl ... --model ...`), and verify 4-level joint events (`demand >= blocked >= actionable >= exposed`).
+       2. Generate paired probe specs (`hw-evidence --plan "<hypothesis>"`), import paired disjoint RTL + model window exports (`hw-evidence --rtl ... --model ...`), and verify 4-level joint events (`demand >= blocked >= actionable >= exposed`). Keep hypothesis-specific RTL probes on ephemeral branches/patches (never merge into RTL mainline); only promote reusable counters behind compile-time perf switches.
        3. Submit `record --stage HW` with `boundary_alignment`, `model_sw_review`, `unexplained`, `hypotheses` (or `[]` if observation-only), and—only when dynamically verified—a single finding bound to `evidence_id` with `verification_evidence` and `alternative_review`.
      - *Slow Path (approval-gated)*: only when a current `REVIEWABLE` What-If predicts positive E2E savings `<= opportunity_ceiling` meeting `min_gain_pct` and human approves, unlock via `diffperf loop next-phase --run-id <run_id> --approve-hw` and run `--action-type hw_opt`.
    - **Switch HW → SW (completes 1 full round)**: `python3 -m diffperf loop next-phase --run-id <run_id> --note "Returning to SW phase"`.
