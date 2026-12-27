@@ -9,9 +9,12 @@ import os
 import subprocess
 import sys
 
-DIFFPERF_ROOT = "/nfs/home/cailuoshan/AIPerfAnalysis/DiffPerf-Workflow"
-LLMCOMPASS_ROOT = "/nfs/home/cailuoshan/AIPerfAnalysis/LLMCompass"
-XSAI_ROOT = "/nfs/home/cailuoshan/AIPerfAnalysis/xsai-env"
+# Some workflow hosts execute scripts without defining __file__.
+_script = globals().get("__file__")
+_default_root = os.path.dirname(os.path.dirname(os.path.abspath(_script))) if _script else os.getcwd()
+DIFFPERF_ROOT = os.path.abspath(os.environ.get("DIFFPERF_ROOT", _default_root))
+LLMCOMPASS_ROOT = os.environ.get("LLMCOMPASS_ROOT", "not configured")
+XSAI_ROOT = os.environ.get("XSAI_ROOT", "not configured")
 
 run_id = args["run_id"]
 target = args.get("target", "auto")
@@ -67,11 +70,12 @@ prompt = (
     f"Audit context packet (metrics, checklist, ledger, attached probes, iteration diff):\n"
     f"```json\n{json.dumps(ctx, indent=2, ensure_ascii=False)}\n```\n\n"
     f"Instructions:\n"
-    f"1. Follow `guide.checklist` using real source files and evidence. For HW, start with `gap_review` and `dynamic_plan` "
-    f"(see `HW_EVIDENCE.md`): reconcile signed differences/boundaries first, use `hypotheses=[]` if only boundary probes "
-    f"are justified, keep `findings=[]` and `delta_uarch_cycles=0` until paired `dynamic_evidence` verifies an exposed "
-    f"opportunity (binding exact `evidence_id`, `hypothesis`, `verification_evidence`, and `alternative_review`).\n"
-    f"2. If required sub-stage profiles (SW) or PMU/RTL counters (HW) are missing, set status='BLOCKED_ON_DATA' "
+    f"1. Follow `guide.checklist` using real source files and evidence. For HW (`HW/analyze` A1-A5 & `HW/optimization` O1-O5, see `HW_FLOW.md`), "
+    f"start with `gap_review` (A1), collect paired Expected (G_E) & Actual (G_A) execution dependency graphs with FID/RID & work_key (A2-A3), "
+    f"run `hw-graph-diff` (A4) and `hw-replay` + `hw-diagnose` (A5) to confirm `OPPORTUNITY_CONFIRMED` with a `bottleneck_id`. "
+    f"Keep `findings=[]` and `delta_uarch_cycles=0` until paired `hw-evidence` verifies an exposed, cross-iteration accumulable opportunity "
+    f"meeting `hw_min_gain_pct` (binding exact `bottleneck_id`, `evidence_id`, `hypothesis`, `verification_evidence`, and `alternative_review`).\n"
+    f"2. If required sub-stage profiles (SW) or execution-graph / RTL counters (HW) are missing, set status='BLOCKED_ON_DATA' "
     f"and populate `probe_request` with exact provider ('LLMCompass' or 'XSAI'), requested_fields, and suggested_commands.\n"
     f"3. Otherwise set status='DONE', quantify the gap in cycles, and list concrete findings (including any model alignment fixes).\n"
     f"4. Return your result strictly matching the required JSON schema."

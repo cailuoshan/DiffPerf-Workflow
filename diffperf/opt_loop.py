@@ -31,7 +31,8 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
-from diffperf.audit_guides import CO_DESIGN_PHASE_GUIDES
+from diffperf.audit_guides import STAGE_GUIDES
+from diffperf.causal_graph import current_bottleneck_report
 from diffperf.hw_evidence import checked_review
 from diffperf.ledger import active_iter_dir, iterate_run
 
@@ -183,7 +184,9 @@ def _fresh_round_progress(ts: float) -> Dict[str, Any]:
         "phase_no_gain_streak": 0,
         "phase_started_ts": ts,
         "hw_rtl_approved": False,
-        "hw_fast_note": "",
+        "approved_evidence_id": None,
+        "approved_bottleneck_id": None,
+        "hw_analyze_note": "",
     }
 
 
@@ -197,7 +200,7 @@ def _extract_backlog(run_dir: str, target_filter: Optional[str] = None) -> List[
     for tid, entry in ledger.get("targets", {}).items():
         if target_filter and tid != target_filter:
             continue
-        for stage in ("B", "C", "A"):
+        for stage in ("SW", "HW", "MODEL"):
             st = (entry.get("stages") or {}).get(stage)
             if not st:
                 continue
@@ -218,6 +221,11 @@ def _extract_backlog(run_dir: str, target_filter: Optional[str] = None) -> List[
     return items
 
 
+def _norm_hw_subphase(sub: Optional[str]) -> str:
+    """Normalize HW subphase names to 'analyze' (A1-A5) or 'optimization' (O1-O5)."""
+    return "optimization" if sub == "optimization" else "analyze"
+
+
 def init_loop(
     run_dir: str,
     executor_spec: str,
@@ -230,6 +238,7 @@ def init_loop(
     max_hours: float = 24.0,
     gap_pct: float = 10.0,
     min_gain_pct: float = 0.0,
+    hw_min_gain_pct: float = 1.0,
     max_trials: int = 50,
     phase_max_trials: int = 3,
     phase_max_hours: float = 6.0,
@@ -267,6 +276,7 @@ def init_loop(
             "max_hours": float(max_hours),
             "gap_pct": float(gap_pct),
             "min_gain_pct": float(min_gain_pct),
+            "hw_min_gain_pct": float(hw_min_gain_pct),
             "max_trials": int(max_trials),
             "phase_max_trials": int(phase_max_trials),
             "phase_max_hours": float(phase_max_hours),
@@ -276,7 +286,7 @@ def init_loop(
         },
         "active_target": active_target,
         "phase": "SW",
-        "hw_subphase": "fast",
+        "hw_subphase": "analyze",
         "completed_rounds": 0,
         "round_progress": _fresh_round_progress(ts),
         "completed_targets": [],
@@ -331,11 +341,19 @@ def check_loop_status(
     elif len(state["trials"]) >= c["max_trials"]:
         should_stop, reason = True, "STOP_MAX_TRIALS"
 
+    hw_diag = None
+    try:
+        bn = current_bottleneck_report(idir, target_id)
+        if bn:
+            hw_diag = bn.get("diagnosis")
+    except (ValueError, OSError):
+        hw_diag = None
+
     # Level 2: Target & Phase recommendations (when not globally stopped)
     recommended_action = reason
     if not should_stop:
         phase = state["phase"]
-        hw_sub = state.get("hw_subphase", "fast")
+        hw_sub = _norm_hw_subphase(state.get("hw_subphase"))
         phase_exhausted = (
             rp["phase_trials"] >= c["phase_max_trials"]
             or phase_elapsed_hr >= c["phase_max_hours"]
@@ -352,25 +370,27 @@ def check_loop_status(
         ):
             recommended_action = "RERANK_SWITCH_TARGET"
         elif phase == "SW":
-            recommended_action = "SWITCH_TO_HW_FAST" if phase_exhausted else "CONTINUE_SW"
+            recommended_action = "SWITCH_TO_HW_ANALYZE" if phase_exhausted else "CONTINUE_SW"
         else:
-            if hw_sub == "fast":
-                if phase_exhausted:
+            if hw_sub == "analyze":
+                if hw_diag == "CONSTRAINT_BOUND":
+                    recommended_action = "CONSTRAINT_BOUND_SWITCH_TO_SW_OR_NEXT"
+                elif phase_exhausted:
                     try:
                         _hw_gate(run_dir, target_id, c)
                     except (ValueError, OSError):
                         recommended_action = "COLLECT_HW_EVIDENCE_OR_SWITCH_TO_SW"
                     else:
-                        recommended_action = "SWITCH_TO_SW_OR_APPROVE_HW_SLOW"
+                        recommended_action = "SWITCH_TO_SW_OR_APPROVE_HW_OPTIMIZATION"
                 else:
-                    recommended_action = "CONTINUE_HW_FAST"
+                    recommended_action = "CONTINUE_HW_ANALYZE"
             else:
                 if c["require_hw_approval"] and not rp.get("hw_rtl_approved"):
-                    recommended_action = "AWAIT_HW_SLOW_APPROVAL"
+                    recommended_action = "AWAIT_HW_OPTIMIZATION_APPROVAL"
                 elif phase_exhausted:
                     recommended_action = "SWITCH_TO_SW"
                 else:
-                    recommended_action = "CONTINUE_HW_SLOW"
+                    recommended_action = "CONTINUE_HW_OPTIMIZATION"
 
     accepted = [t for t in state["trials"] if t["status"] == "ACCEPTED"]
     rejected = [t for t in state["trials"] if t["status"].startswith("REJECTED")]
@@ -382,8 +402,9 @@ def check_loop_status(
         "recommended_action": recommended_action,
         "active_target": target_id,
         "phase": state["phase"],
-        "hw_subphase": state.get("hw_subphase", "fast") if state["phase"] == "HW" else None,
-        "phase_guide": CO_DESIGN_PHASE_GUIDES[state["phase"]]["name"],
+        "hw_subphase": _norm_hw_subphase(state.get("hw_subphase")) if state["phase"] == "HW" else None,
+        "hw_diagnosis": hw_diag,
+        "phase_guide": STAGE_GUIDES[state["phase"]]["name"],
         "completed_rounds": state["completed_rounds"],
         "rerank_every_rounds": c["rerank_every_rounds"],
         "phase_trials": rp["phase_trials"],
@@ -407,28 +428,34 @@ def check_loop_status(
 
 def _hw_gate(run_dir: str, target: str, constraints: Dict[str, Any]) -> Dict[str, Any]:
     ledger = _load_json(os.path.join(run_dir, "ledger.json"))
-    review = ledger["targets"].get(target, {}).get("stages", {}).get("C") or {}
+    review = ledger["targets"].get(target, {}).get("stages", {}).get("HW") or {}
     if not review.get("dynamic_evidence"):
         raise ValueError("Record a verified HW review before approval")
     evidence = checked_review(active_iter_dir(run_dir), target, review, approve=True)
-    if evidence["predicted_pct"] < constraints["min_gain_pct"]:
-        raise ValueError("Predicted E2E gain below configured threshold")
-    return evidence
+    hw_min = float(constraints.get("hw_min_gain_pct", constraints["min_gain_pct"]))
+    if evidence["e2e_ceiling_pct"] < hw_min:
+        raise ValueError(f"Exposed E2E ceiling ({evidence['e2e_ceiling_pct']:.2f}%) below hw_min_gain_pct ({hw_min:.2f}%)")
+    if evidence["predicted_pct"] < hw_min:
+        raise ValueError(f"Predicted E2E gain ({evidence['predicted_pct']:.2f}%) below hw_min_gain_pct ({hw_min:.2f}%)")
+    return {**evidence, "bottleneck_id": review["bottleneck_id"]}
 
 
 def advance_phase(
     run_dir: str,
     note: str = "",
-    approve_hw_slow: bool = False,
+    approve_hw: bool = False,
+    back_to_analyze: bool = False,
     now_ts: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Transition SW -> HW(fast), HW(fast) -> HW(slow) [if approved], or HW -> SW (completing a round)."""
+    """Transition SW -> HW/analyze, HW/analyze -> HW/optimization [--approve-hw],
+    HW/optimization -> HW/analyze [--back-to-analyze, O5], or HW -> SW (completing a round).
+    """
     state_path = _loop_state_path(run_dir)
     state = _load_json(state_path)
     ts = now_ts if now_ts is not None else time.time()
     rp = state["round_progress"]
     prev_phase = state["phase"]
-    prev_sub = state.get("hw_subphase", "fast")
+    prev_sub = _norm_hw_subphase(state.get("hw_subphase"))
     c = state["constraints"]
 
     event: Dict[str, Any] = {
@@ -441,27 +468,40 @@ def advance_phase(
     target_stalled = False
     if prev_phase == "SW":
         state["phase"] = "HW"
-        state["hw_subphase"] = "fast"
+        state["hw_subphase"] = "analyze"
         rp["phase_trials"] = 0
         rp["phase_no_gain_streak"] = 0
         rp["phase_started_ts"] = ts
         rp["hw_rtl_approved"] = False
-    elif prev_phase == "HW" and approve_hw_slow:
-        # Unlock HW/slow (or refresh approval after replacing evidence without resetting budgets).
-        event["evidence_id"] = _hw_gate(run_dir, state["active_target"], c)["evidence_id"]
-        rp["approved_evidence_id"] = event["evidence_id"]
-        state["hw_subphase"] = "slow"
+        rp["approved_evidence_id"] = None
+        rp["approved_bottleneck_id"] = None
+    elif prev_phase == "HW" and back_to_analyze:
+        # O5 failure attribution: return to HW/analyze (A5) to re-verify causal edges
+        state["hw_subphase"] = "analyze"
+        rp["hw_rtl_approved"] = False
+        rp["approved_evidence_id"] = None
+        rp["approved_bottleneck_id"] = None
+        rp["phase_trials"] = 0
+        rp["phase_no_gain_streak"] = 0
+        rp["phase_started_ts"] = ts
+    elif prev_phase == "HW" and approve_hw:
+        gate = _hw_gate(run_dir, state["active_target"], c)
+        event["evidence_id"] = gate["evidence_id"]
+        event["bottleneck_id"] = gate["bottleneck_id"]
+        rp["approved_evidence_id"] = gate["evidence_id"]
+        rp["approved_bottleneck_id"] = gate["bottleneck_id"]
+        state["hw_subphase"] = "optimization"
         rp["hw_rtl_approved"] = True
-        rp["hw_fast_note"] = note
+        rp["hw_analyze_note"] = note
         rp["phase_trials"] = 0
         rp["phase_no_gain_streak"] = 0
         rp["phase_started_ts"] = ts
     else:
-        # HW (fast or slow) -> SW: completes one full SW+HW co-design round
+        # HW (analyze or optimization) -> SW: completes one full SW+HW co-design round
         dual_phase_zero_progress = (rp["sw_accepted"] == 0 and rp["hw_accepted"] == 0)
         state["completed_rounds"] += 1
         state["phase"] = "SW"
-        state["hw_subphase"] = "fast"
+        state["hw_subphase"] = "analyze"
         state["round_progress"] = _fresh_round_progress(ts)
         if dual_phase_zero_progress:
             target_stalled = True
@@ -512,7 +552,7 @@ def switch_target(
     picked = new_target or _pick_global_top_target(ranking, exclude=state["completed_targets"])
     state["active_target"] = picked
     state["phase"] = "SW"
-    state["hw_subphase"] = "fast"
+    state["hw_subphase"] = "analyze"
     state["completed_rounds"] = 0
     state["round_progress"] = _fresh_round_progress(ts)
     state["phase_history"].append(
@@ -586,20 +626,23 @@ def run_trial_step(
     rp = state["round_progress"]
     c = state["constraints"]
 
-    # Gate slow-path RTL optimization on explicit human approval
+    # Gate HW/optimization RTL edits on A5 OPPORTUNITY_CONFIRMED + O2 REVIEWABLE + human approval
     if action_type == "hw_opt":
         if c["require_hw_approval"] and not rp.get("hw_rtl_approved"):
             raise PermissionError(
-                "HW slow-path RTL optimization (`hw_opt`) requires human approval first. "
-                "Run `diffperf loop next-phase --run-id <id> --approve-hw` after HW fast-path What-If."
+                "HW/optimization RTL edits (`hw_opt`) require human approval first. "
+                "Run `diffperf loop next-phase --run-id <id> --approve-hw` after A5 diagnosis and O2 evidence."
             )
 
-        if state["phase"] != "HW" or eff_target != state["active_target"]:
-            raise PermissionError("hw_opt must use the active HW target")
+        if state["phase"] != "HW" or _norm_hw_subphase(state.get("hw_subphase")) != "optimization" or eff_target != state["active_target"]:
+            raise PermissionError("hw_opt must run in HW/optimization on the active HW target")
         ev = _hw_gate(run_dir, eff_target, c)
-        evidence_id, predicted = ev["evidence_id"], ev["predicted_saving"]
-        if c["require_hw_approval"] and rp.get("approved_evidence_id") != evidence_id:
-            raise PermissionError("Evidence changed; renew HW approval")
+        evidence_id, bottleneck_id, predicted = ev["evidence_id"], ev["bottleneck_id"], ev["predicted_saving"]
+        if c["require_hw_approval"] and (
+            rp.get("approved_evidence_id") != evidence_id
+            or rp.get("approved_bottleneck_id") != bottleneck_id
+        ):
+            raise PermissionError("Evidence or bottleneck report changed; renew HW approval")
 
     trial_idx = len(state["trials"]) + 1
     safe_tag = (tag or f"{eff_target}_{action_type}_t{trial_idx}").replace(" ", "_")
@@ -683,6 +726,7 @@ def run_trial_step(
 
     if action_type == "hw_opt":
         record["evidence_id"] = evidence_id
+        record["bottleneck_id"] = bottleneck_id
     # 1. Build & functional correctness verification
     ver = executor.build_and_verify(trial_id, trial_dir)
     record["verify"] = ver
@@ -722,6 +766,9 @@ def run_trial_step(
 
     # 3. Isolated staging evaluation via diffperf iterate
     iter_kind = "uarch_opt" if action_type == "hw_opt" else "sw_opt"
+    base_rank = _load_json(os.path.join(active_iter_dir(run_dir), "ranking.json"))
+    t_before_m = _find_target_metrics(base_rank, eff_target)
+    target_before = t_before_m["actual_cycles"] if t_before_m else 0
     with tempfile.TemporaryDirectory(prefix="diffperf_stage_") as tmpdir:
         staged_run = os.path.join(tmpdir, os.path.basename(os.path.abspath(run_dir)))
         shutil.copytree(run_dir, staged_run)
@@ -739,10 +786,16 @@ def run_trial_step(
         old_e2e = diff_prev["e2e_actual_base_cycles"]
         new_e2e = diff_prev["e2e_actual_curr_cycles"]
         gain_pct = ((old_e2e - new_e2e) / max(1, old_e2e)) * 100.0
+        staged_rank = _load_json(os.path.join(active_iter_dir(staged_run), "ranking.json"))
+        t_after_m = _find_target_metrics(staged_rank, eff_target)
+        target_after = t_after_m["actual_cycles"] if t_after_m else 0
 
     record["e2e_before"] = old_e2e
     record["e2e_after"] = new_e2e
     record["gain_pct"] = round(gain_pct, 3)
+    record["target_cycles_before"] = target_before
+    record["target_cycles_after"] = target_after
+    record["target_saving"] = target_before - target_after
 
     rp["phase_trials"] += 1
     if state["phase"] == "SW":
@@ -751,10 +804,15 @@ def run_trial_step(
         rp["hw_trials"] += 1
 
     if action_type == "hw_opt":
-        record.update(predicted_saving=predicted, measured_saving=old_e2e-new_e2e,
-                      prediction_error=old_e2e-new_e2e-predicted)
-    min_gain = c["min_gain_pct"]
-    if new_e2e < old_e2e and gain_pct >= min_gain:
+        record.update(predicted_saving=predicted, measured_saving=old_e2e - new_e2e,
+                      prediction_error=old_e2e - new_e2e - predicted)
+        min_gain = float(c.get("hw_min_gain_pct", c["min_gain_pct"]))
+    else:
+        min_gain = float(c["min_gain_pct"])
+
+    e2e_ok = new_e2e < old_e2e and gain_pct >= min_gain
+    target_ok = (action_type != "hw_opt") or (target_before <= 0) or (target_after < target_before)
+    if e2e_ok and target_ok:
         commit_msg = f"[DiffPerf][{eff_target}][{action_type}] {summary} (E2E {gain_pct:+.2f}%)"
         new_sha = git.commit(commit_msg)
         iter_res = iterate_run(
@@ -776,6 +834,19 @@ def run_trial_step(
             rp["sw_accepted"] += 1
         else:
             rp["hw_accepted"] += 1
+    elif e2e_ok and not target_ok:
+        git.rollback(base_commit)
+        record["status"] = "REJECTED_NO_TARGET_GAIN"
+        record["detail"] = (
+            f"Rejected & rolled back: target '{eff_target}' did not improve "
+            f"({target_before/1e6:.3f}M -> {target_after/1e6:.3f}M) despite E2E {gain_pct:+.2f}%."
+        )
+        if action_type == "hw_opt":
+            record["o5_next_step"] = (
+                "Inspect intermediate metrics: adjust candidate in O1, or run "
+                "`diffperf loop next-phase --back-to-analyze` to revisit A5 causal edges."
+            )
+        rp["phase_no_gain_streak"] += 1
     else:
         git.rollback(base_commit)
         record["status"] = "REJECTED_NO_GAIN"
@@ -783,6 +854,11 @@ def run_trial_step(
             f"Rejected & rolled back: E2E {old_e2e/1e6:.3f}M -> {new_e2e/1e6:.3f}M "
             f"({gain_pct:+.2f}% < min_gain {min_gain:.2f}%)."
         )
+        if action_type == "hw_opt":
+            record["o5_next_step"] = (
+                "Inspect intermediate metrics: adjust candidate in O1, or run "
+                "`diffperf loop next-phase --back-to-analyze` to revisit A5 causal edges."
+            )
         rp["phase_no_gain_streak"] += 1
 
     state["trials"].append(record)

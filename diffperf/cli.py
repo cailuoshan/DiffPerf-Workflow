@@ -7,8 +7,8 @@ import sys
 from typing import Any, Dict
 
 from diffperf.adapters import adapt_compare_csv, adapt_xsai_log
-from diffperf import hw_evidence
-from diffperf.audit_guides import build_audit_context
+from diffperf import causal_graph, hw_evidence
+from diffperf.audit_guides import CAUSAL_GRAPH_PLAN, build_audit_context
 from diffperf.ingest import align_snapshots
 from diffperf.ledger import (
     active_iter_dir,
@@ -179,6 +179,55 @@ def cmd_rank(args: argparse.Namespace) -> None:
     print(f"[OK] Saved report  -> {report_path}")
 
 
+def _resolve_probe_or_json(rdir: str, target: str, src: str, provider: str) -> Dict[str, Any]:
+    if src.startswith("@"):
+        pid = src[1:]
+        matches = [
+            p for p in get_attached_probes(rdir, target)
+            if p["probe_id"] == pid and p["provider"] == provider
+            and p["stage"].upper() == "HW" and p["status"] == "FULFILLED"
+            and "result_payload" in p
+        ]
+        if len(matches) != 1:
+            raise ValueError(f"Expected a unique attached HW probe '{pid}' from {provider} for target '{target}'")
+        return matches[0]["result_payload"]
+    return _load_json(src)
+
+
+def cmd_hw_graph_diff(args: argparse.Namespace) -> None:
+    rdir = _run_dir(args.runs_root, args.run_id)
+    idir = active_iter_dir(rdir)
+    if args.plan:
+        if args.expected or args.actual:
+            raise ValueError("Plan separately from graph diff import")
+        print(json.dumps(causal_graph.graph_probe_specs(idir, args.target, args.plan), indent=2, ensure_ascii=False))
+        return
+    if not args.expected or not args.actual:
+        raise ValueError("Supply both --expected (G_E) and --actual (G_A), or --plan")
+    g_e = _resolve_probe_or_json(rdir, args.target, args.expected, "LLMCompass")
+    g_a = _resolve_probe_or_json(rdir, args.target, args.actual, "XSAI")
+    res = causal_graph.archive_graph_diff(idir, args.target, g_e, g_a, tolerance=args.tolerance)
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+
+
+def cmd_hw_replay(args: argparse.Namespace) -> None:
+    rdir = _run_dir(args.runs_root, args.run_id)
+    idir = active_iter_dir(rdir)
+    g_a = causal_graph.load_current_actual_graph(idir, args.target)
+    mods = _load_json(args.changes)
+    res = causal_graph.replay_candidate(g_a, mods, scope=causal_graph.graph_identity(idir, args.target))
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+
+
+def cmd_hw_diagnose(args: argparse.Namespace) -> None:
+    rdir = _run_dir(args.runs_root, args.run_id)
+    idir = active_iter_dir(rdir)
+    rep = _load_json(args.report)
+    res = causal_graph.record_bottleneck_report(idir, args.target, rep)
+    generate_report_md(rdir)
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+
+
 def cmd_hw_evidence(args: argparse.Namespace) -> None:
     rdir = _run_dir(args.runs_root, args.run_id)
     idir = active_iter_dir(rdir)
@@ -193,22 +242,16 @@ def cmd_hw_evidence(args: argparse.Namespace) -> None:
         src = getattr(args, side)
         if not src:
             continue
-        if src.startswith("@"):
-            pid = src[1:]
-            matches = [
-                p for p in get_attached_probes(rdir, args.target)
-                if p["probe_id"] == pid and p["provider"] == provider
-                and p["stage"].upper() in ("C", "HW") and p["status"] == "FULFILLED"
-                and "result_payload" in p
-            ]
-            if len(matches) != 1:
-                raise ValueError(f"Expected a unique attached {side} probe for this target")
-            packet[side] = matches[0]["result_payload"]
-        else:
-            packet[side] = _load_json(src)
+        packet[side] = _resolve_probe_or_json(rdir, args.target, src, provider)
     if not packet:
         raise ValueError("Supply --rtl and/or --model")
-    print(json.dumps(hw_evidence.archive(idir, args.target, packet), indent=2, ensure_ascii=False))
+    print(
+        json.dumps(
+            hw_evidence.archive(idir, args.target, packet, bottleneck_id=args.bottleneck_id),
+            indent=2,
+            ensure_ascii=False,
+        )
+    )
 
 
 def cmd_audit_context(args: argparse.Namespace) -> None:
@@ -221,7 +264,7 @@ def cmd_audit_context(args: argparse.Namespace) -> None:
     probes = get_attached_probes(rdir, args.target)
     iter_ctx = load_iteration_context(rdir)
 
-    is_hw = args.stage.upper() in ("HW", "C")
+    is_hw = args.stage.upper() == "HW"
     sources: Dict[str, Any] = {}
     if is_hw:
         for arg, fname, field in (
@@ -236,7 +279,11 @@ def cmd_audit_context(args: argparse.Namespace) -> None:
         snapshot, ranking, entry, args.target, args.stage, probes, iteration_context=iter_ctx, **sources
     )
     if is_hw:
-        ctx["dynamic_plan"] = {**hw_evidence.PLAN, "identity": hw_evidence.identity(idir, args.target)}
+        ident = hw_evidence.identity(idir, args.target)
+        ctx["causal_graph_plan"] = {**CAUSAL_GRAPH_PLAN, "identity": ident}
+        ctx["current_graph_diff"] = causal_graph.current_graph_diff(idir, args.target)
+        ctx["current_bottleneck_report"] = causal_graph.current_bottleneck_report(idir, args.target)
+        ctx["dynamic_plan"] = {**hw_evidence.PLAN, "identity": ident}
         ctx["dynamic_evidence"] = hw_evidence.current(idir, args.target)
     if args.out:
         _save_json(args.out, ctx)
@@ -357,6 +404,7 @@ def cmd_loop_init(args: argparse.Namespace) -> None:
         max_hours=args.max_hours,
         gap_pct=args.gap_pct,
         min_gain_pct=args.min_gain_pct,
+        hw_min_gain_pct=args.hw_min_gain_pct,
         max_trials=args.max_trials,
         phase_max_trials=args.phase_max_trials,
         phase_max_hours=args.phase_max_hours,
@@ -407,7 +455,8 @@ def cmd_loop_next_phase(args: argparse.Namespace) -> None:
     res = advance_phase(
         rdir,
         note=args.note,
-        approve_hw_slow=args.approve_hw,
+        approve_hw=args.approve_hw,
+        back_to_analyze=args.back_to_analyze,
     )
     print(json.dumps(res, indent=2, ensure_ascii=False))
 
@@ -460,33 +509,55 @@ def build_parser() -> argparse.ArgumentParser:
     p_rank.add_argument("--top", type=int, default=10)
     p_rank.set_defaults(func=cmd_rank)
 
-    p_ctx = sub.add_parser("audit-context", help="Step 3: Export standardized context packet for SW/HW co-design (or A/B/C).")
+    p_ctx = sub.add_parser("audit-context", help="S3: Export standardized context packet for MODEL / SW / HW co-design.")
     p_ctx.add_argument("--run-id", required=True)
     p_ctx.add_argument("--target", required=True)
-    p_ctx.add_argument("--stage", choices=["SW", "HW", "sw", "hw", "A", "B", "C", "a", "b", "c"], required=True)
+    p_ctx.add_argument("--stage", choices=["MODEL", "SW", "HW", "model", "sw", "hw"], required=True)
     p_ctx.add_argument("--out", default=None)
     p_ctx.set_defaults(func=cmd_audit_context)
 
-    p_rec = sub.add_parser("record", help="Step 3: Record SW/HW/Model audit result JSON into ledger.")
+    p_rec = sub.add_parser("record", help="S3: Record MODEL / SW / HW attribution result JSON into ledger.")
     p_rec.add_argument("--run-id", required=True)
     p_rec.add_argument("--target", required=True)
-    p_rec.add_argument("--stage", choices=["SW", "HW", "MODEL", "sw", "hw", "model", "A", "B", "C", "a", "b", "c"], required=True)
+    p_rec.add_argument("--stage", choices=["MODEL", "SW", "HW", "model", "sw", "hw"], required=True)
     p_rec.add_argument("--result", required=True)
     p_rec.add_argument("--force", action="store_true")
     p_rec.set_defaults(func=cmd_record)
 
-    p_hw = sub.add_parser("hw-evidence", help="Pair RTL and model window exports for the current target")
+    p_gd = sub.add_parser("hw-graph-diff", help="S3-HW (A4): Align & diff Expected (G_E) vs Actual (G_A) execution dependency graphs.")
+    p_gd.add_argument("--run-id", required=True)
+    p_gd.add_argument("--target", required=True)
+    p_gd.add_argument("--plan", help="Emit paired G_E / G_A probe request templates for this fragment")
+    p_gd.add_argument("--expected", help="Expected execution graph G_E JSON (or @<probe_id>)")
+    p_gd.add_argument("--actual", help="Actual execution graph G_A JSON (or @<probe_id>)")
+    p_gd.add_argument("--tolerance", type=int, default=0, help="Endpoint cycle tolerance (default: 0)")
+    p_gd.set_defaults(func=cmd_hw_graph_diff)
+
+    p_rep_hw = sub.add_parser("hw-replay", help="S3-HW (A5/O2): Closed-loop DAG candidate replay & bottleneck-shift check on archived G_A.")
+    p_rep_hw.add_argument("--run-id", required=True)
+    p_rep_hw.add_argument("--target", required=True)
+    p_rep_hw.add_argument("--changes", required=True, help="JSON file specifying remove_edges / override_edge_latency / override_explicit_wait")
+    p_rep_hw.set_defaults(func=cmd_hw_replay)
+
+    p_diag = sub.add_parser("hw-diagnose", help="S3-HW (A5): Record diagnosis conclusion (NEED_DATA/CONSTRAINT_BOUND/LOCALIZED/OPPORTUNITY_CONFIRMED) & Bottleneck Report.")
+    p_diag.add_argument("--run-id", required=True)
+    p_diag.add_argument("--target", required=True)
+    p_diag.add_argument("--report", required=True, help="A5 Bottleneck Report JSON path")
+    p_diag.set_defaults(func=cmd_hw_diagnose)
+
+    p_hw = sub.add_parser("hw-evidence", help="S3-HW (O2): Pair RTL & model candidate window exports with 4-level joint cycles & ROI gating.")
     p_hw.add_argument("--run-id", required=True)
     p_hw.add_argument("--target", required=True)
     p_hw.add_argument("--plan", help="Emit paired probe request specs for this hypothesis")
-    p_hw.add_argument("--rtl", help="RTL counter or cycle trace JSON")
-    p_hw.add_argument("--model", help="Model runtime window JSON")
+    p_hw.add_argument("--rtl", help="RTL counter or cycle trace JSON (or @<probe_id>)")
+    p_hw.add_argument("--model", help="Model runtime window JSON (or @<probe_id>)")
+    p_hw.add_argument("--bottleneck-id", default=None, help="Bind candidate evidence to an A5 bottleneck_id")
     p_hw.set_defaults(func=cmd_hw_evidence)
 
-    p_preq = sub.add_parser("request-probe", help="Step 3: Create ProbeRequest for LLMCompass or XSAI.")
+    p_preq = sub.add_parser("request-probe", help="S3: Create ProbeRequest for LLMCompass or XSAI.")
     p_preq.add_argument("--run-id", required=True)
     p_preq.add_argument("--target", required=True)
-    p_preq.add_argument("--stage", choices=["SW", "HW", "sw", "hw", "A", "B", "C", "a", "b", "c"], required=True)
+    p_preq.add_argument("--stage", choices=["MODEL", "SW", "HW", "model", "sw", "hw"], required=True)
     p_preq.add_argument("--provider", choices=["LLMCompass", "XSAI"], required=True)
     p_preq.add_argument("--spec", required=True)
     p_preq.set_defaults(func=cmd_request_probe)
@@ -541,12 +612,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_li.add_argument("--config", default=None, help="Optional JSON config path for SW executor.")
     p_li.add_argument("--source-repo", required=True, help="Git repo for SW optimizations.")
     p_li.add_argument("--target", default=None, help="Initial target operator/family (default: global Top-1).")
-    p_li.add_argument("--hw-executor", default=None, help="Optional HW slow-path executor spec.")
+    p_li.add_argument("--hw-executor", default=None, help="Optional HW/implement executor spec.")
     p_li.add_argument("--hw-config", default=None, help="Optional HW executor JSON config.")
-    p_li.add_argument("--hw-source-repo", default=None, help="Optional RTL git repo for HW slow-path.")
+    p_li.add_argument("--hw-source-repo", default=None, help="Optional RTL git repo for HW/implement.")
     p_li.add_argument("--max-hours", type=float, default=24.0, help="Global wall-clock budget in hours (default: 24).")
     p_li.add_argument("--gap-pct", type=float, default=10.0, help="Convergence threshold vs Oracle %% (default: 10).")
-    p_li.add_argument("--min-gain-pct", type=float, default=0.0, help="Min E2E reduction %% to accept & commit (default: 0).")
+    p_li.add_argument("--min-gain-pct", type=float, default=0.0, help="Min E2E reduction %% to accept SW opt (default: 0).")
+    p_li.add_argument("--hw-min-gain-pct", type=float, default=1.0, help="Min E2E ceiling & predicted/measured gain %% for HW opt (default: 1.0).")
     p_li.add_argument("--max-trials", type=int, default=50)
     p_li.add_argument("--phase-max-trials", type=int, default=3, help="Max trials per SW/HW phase before switching.")
     p_li.add_argument("--phase-max-hours", type=float, default=6.0, help="Max wall-clock hours per SW/HW phase.")
@@ -578,10 +650,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_lt.add_argument("--skip-measure", action="store_true", help="Stop after correctness verification.")
     p_lt.set_defaults(func=cmd_loop_step)
 
-    p_np = loop_sub.add_parser("next-phase", help="Advance SW -> HW(fast), HW(fast) -> HW(slow) [--approve-hw], or HW -> SW.")
+    p_np = loop_sub.add_parser("next-phase", help="Advance SW -> HW/analyze, HW/analyze -> HW/optimization [--approve-hw], HW/optimization -> HW/analyze [--back-to-analyze], or HW -> SW.")
     p_np.add_argument("--run-id", required=True)
-    p_np.add_argument("--note", default="", help="Phase transition summary / HW fast-path What-If conclusion.")
-    p_np.add_argument("--approve-hw", action="store_true", help="Approve HW slow-path RTL modification.")
+    p_np.add_argument("--note", default="", help="Phase transition summary / HW/analyze conclusion.")
+    p_np.add_argument("--approve-hw", action="store_true", help="Approve HW/optimization RTL modification (requires OPPORTUNITY_CONFIRMED + REVIEWABLE).")
+    p_np.add_argument("--back-to-analyze", action="store_true", help="O5 failure attribution: return from HW/optimization to HW/analyze (A5).")
     p_np.set_defaults(func=cmd_loop_next_phase)
 
     p_st = loop_sub.add_parser("switch-target", help="Switch active_target (auto global Top-1 or explicit --target) and reset to SW Phase.")

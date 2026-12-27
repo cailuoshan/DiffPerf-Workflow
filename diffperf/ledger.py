@@ -7,7 +7,12 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from diffperf.schema import ProbeRequest
-from diffperf.hw_evidence import render_hw_review_md, validate_stage_c
+from diffperf.causal_graph import (
+    current_bottleneck_report,
+    current_graph_diff,
+    render_hw_diagnosis_md,
+)
+from diffperf.hw_evidence import render_hw_review_md, validate_hw_review
 
 
 def _now_iso() -> str:
@@ -128,7 +133,7 @@ def ensure_target_entry(
                 "residual_cycles": total_gap,
             },
             "status": "PENDING",
-            "stages": {"A": None, "B": None, "C": None},
+            "stages": {"MODEL": None, "SW": None, "HW": None},
             "history": [],
         }
     return targets[target_id]
@@ -136,10 +141,9 @@ def ensure_target_entry(
 
 def _normalize_stage_key(stage: str) -> str:
     s = stage.upper()
-    aliases = {"MODEL": "A", "SW": "B", "HW": "C", "A": "A", "B": "B", "C": "C"}
-    if s not in aliases:
-        raise ValueError(f"Invalid stage/phase '{stage}'. Must be 'SW', 'HW', 'MODEL', 'A', 'B', or 'C'.")
-    return aliases[s]
+    if s not in ("MODEL", "SW", "HW"):
+        raise ValueError(f"Invalid stage '{stage}'. Must be 'MODEL', 'SW', or 'HW'.")
+    return s
 
 
 def record_stage_result(
@@ -149,30 +153,30 @@ def record_stage_result(
     result: Dict[str, Any],
     force: bool = False,
 ) -> Dict[str, Any]:
-    """Record a SW/HW/Model attribution result into ledger.json (supports flexible SW <-> HW co-design order)."""
+    """Record a MODEL/SW/HW attribution result into ledger.json."""
     stage_u = _normalize_stage_key(stage)
 
     ranking = _load_json(os.path.join(active_iter_dir(run_dir), "ranking.json"))
     ledger = load_or_init_ledger(run_dir, ranking)
     entry = ensure_target_entry(ledger, ranking, target_id)
 
-    if stage_u == "C":
+    if stage_u == "HW":
         remaining = entry["initial_gap_cycles"] - sum(
             entry["waterfall"][k] for k in ("delta_model_cycles", "delta_sw_cycles")
         )
-        result = validate_stage_c(active_iter_dir(run_dir), target_id, result, remaining)
+        result = validate_hw_review(active_iter_dir(run_dir), target_id, result, remaining)
     status = result.get("status", "DONE")
     entry["stages"][stage_u] = dict(result)
     wf = entry["waterfall"]
 
-    if stage_u == "A":
+    if stage_u == "MODEL":
         wf["delta_model_cycles"] = int(result.get("delta_model_cycles", 0))
         entry["calibrated_oracle_cycles"] = (
             entry["oracle_serial_cycles"] + wf["delta_model_cycles"]
         )
-    elif stage_u == "B":
+    elif stage_u == "SW":
         wf["delta_sw_cycles"] = int(result.get("delta_sw_cycles", 0))
-    elif stage_u == "C":
+    elif stage_u == "HW":
         wf["delta_uarch_cycles"] = int(result.get("delta_uarch_cycles", 0))
 
     wf["residual_cycles"] = (
@@ -183,16 +187,16 @@ def record_stage_result(
     )
 
     if status == "BLOCKED_ON_DATA":
-        entry["status"] = f"STAGE_{stage_u}_BLOCKED_ON_DATA"
-    elif stage_u == "C" and status == "DONE":
+        entry["status"] = f"{stage_u}_BLOCKED_ON_DATA"
+    elif stage_u == "HW" and status == "DONE":
         entry["status"] = "CLOSED"
     else:
-        entry["status"] = f"STAGE_{stage_u}_DONE"
+        entry["status"] = f"{stage_u}_DONE"
 
     entry["history"].append(
         {
             "timestamp": _now_iso(),
-            "event": f"record_stage_{stage_u}",
+            "event": f"record_{stage_u}",
             "status": entry["status"],
         }
     )
@@ -213,7 +217,7 @@ def create_probe_request(run_dir: str, probe: ProbeRequest) -> str:
     _save_json(req_path, probe.to_dict())
 
     ledger.setdefault("probes", []).append(probe.to_dict())
-    entry["status"] = f"STAGE_{probe.stage.upper()}_BLOCKED_ON_DATA"
+    entry["status"] = f"{probe.stage.upper()}_BLOCKED_ON_DATA"
     entry["history"].append(
         {
             "timestamp": _now_iso(),
@@ -262,7 +266,7 @@ def attach_probe_result(
     target_entry = ledger.get("targets", {}).get(matched["target"])
     if target_entry is not None:
         stage_u = matched["stage"].upper()
-        target_entry["status"] = f"STAGE_{stage_u}_READY_TO_RESUME"
+        target_entry["status"] = f"{stage_u}_READY_TO_RESUME"
         target_entry["history"].append(
             {
                 "timestamp": _now_iso(),
@@ -534,7 +538,7 @@ def generate_report_md(
     loop_state_path = os.path.join(run_dir, "loop_state.json")
     if os.path.exists(loop_state_path):
         ls = _load_json(loop_state_path)
-        ph = f"{ls['phase']}/{ls.get('hw_subphase', 'fast')}" if ls.get("phase") == "HW" else ls.get("phase", "SW")
+        ph = f"{ls['phase']}/{ls.get('hw_subphase', 'analyze')}" if ls.get("phase") == "HW" else ls.get("phase", "SW")
         acc_cnt = sum(1 for t in ls.get("trials", []) if t.get("status") == "ACCEPTED")
         lines.append(
             f"- **Co-Design Loop**: active=`{ls.get('active_target')}` | phase=`{ph}` | "
@@ -553,9 +557,8 @@ def generate_report_md(
         )
         for tid, entry in targets.items():
             wf = entry["waterfall"]
-            # Pick most recent stage's conclusion_summary or next_action
             conc = ""
-            for st in ("C", "B", "A"):
+            for st in ("HW", "SW", "MODEL"):
                 sd = entry.get("stages", {}).get(st)
                 if sd:
                     conc = sd.get("conclusion_summary") or sd.get("next_action") or ""
@@ -571,17 +574,17 @@ def generate_report_md(
         for tid, entry in targets.items():
             rows = []
             last_next = ""
-            for st in ("A", "B", "C"):
+            for st in ("MODEL", "SW", "HW"):
                 sd = entry.get("stages", {}).get(st)
                 if not sd:
                     continue
                 if sd.get("next_action"):
-                    last_next = f"[3{st}] {sd['next_action']}"
+                    last_next = f"[{st}] {sd['next_action']}"
                 for f in sd.get("findings", []):
                     label = f.get("item") or f.get("unit") or ""
                     est = f.get("estimated_cycles", 0)
                     fix = f.get("recommended_fix") or f.get("recommended_change") or ""
-                    rows.append((f"3{st}", _short_text(label, 68), f"{est/1e6:+.3f}" if est else "0.000", _short_text(fix, 72)))
+                    rows.append((st, _short_text(label, 68), f"{est/1e6:+.3f}" if est else "0.000", _short_text(fix, 72)))
             if rows or last_next:
                 lines.extend(["", f"### 3.{list(targets.keys()).index(tid)+1} `{tid}` (`{entry['status']}`)"])
                 if rows:
@@ -596,7 +599,15 @@ def generate_report_md(
                 if last_next:
                     lines.append(f"- **Decision / Next**: {_short_text(last_next, 160)}")
 
-            review = entry.get("stages", {}).get("C") or {}
+            # Render HW/analyze dual-graph diagnosis & A5 bottleneck report if present for this iteration
+            try:
+                g_diff = current_graph_diff(data_dir, tid)
+                g_bn = current_bottleneck_report(data_dir, tid)
+                lines.extend(render_hw_diagnosis_md(tid, g_diff, g_bn))
+            except (ValueError, OSError):
+                pass
+
+            review = entry.get("stages", {}).get("HW") or {}
             if review.get("review_iteration") == os.path.basename(data_dir):
                 lines.extend(render_hw_review_md(tid, review))
 
@@ -613,7 +624,7 @@ def generate_report_md(
         )
         for p in open_probes:
             lines.append(
-                f"| `{p['probe_id']}` | `{p['target']}` | 3{p['stage']} | {p['provider']} | {_short_text(p.get('reason',''), 90)} |"
+                f"| `{p['probe_id']}` | `{p['target']}` | {p['stage']} | {p['provider']} | {_short_text(p.get('reason',''), 90)} |"
             )
             if p.get("suggested_commands"):
                 cmd_line = " && ".join(p["suggested_commands"])
@@ -894,26 +905,26 @@ def iterate_run(
 
         wf = entry["waterfall"]
         if oracle_changed and kind == "model_cal":
-            entry["stages"]["A"] = None
+            entry["stages"]["MODEL"] = None
             wf["delta_model_cycles"] = 0
             entry["calibrated_oracle_cycles"] = new_ora_s
-            entry["status"] = "STAGE_A_NEEDS_REAUDIT"
+            entry["status"] = "MODEL_NEEDS_REAUDIT"
         else:
             entry["calibrated_oracle_cycles"] = new_ora_s + wf["delta_model_cycles"]
 
-        # A new snapshot requires fresh paired evidence, even after calibration or a probe.
-        if (entry["stages"].get("C") or {}).get("dynamic_evidence"):
-            entry["stages"]["C"] = None
+        # A new snapshot requires fresh paired evidence/diagnosis, even after calibration or a probe.
+        if (entry["stages"].get("HW") or {}).get("dynamic_evidence"):
+            entry["stages"]["HW"] = None
             wf["delta_uarch_cycles"] = 0
             if entry["status"] == "CLOSED":
-                entry["status"] = "STAGE_C_NEEDS_REAUDIT"
+                entry["status"] = "HW_NEEDS_REAUDIT"
         if actual_changed and kind != "probe" and act_shifted:
-            entry["stages"]["B"] = None
-            entry["stages"]["C"] = None
+            entry["stages"]["SW"] = None
+            entry["stages"]["HW"] = None
             wf["delta_sw_cycles"] = 0
             wf["delta_uarch_cycles"] = 0
-            if entry["stages"]["A"] and entry["stages"]["A"].get("status") == "DONE":
-                entry["status"] = "STAGE_A_DONE"
+            if entry["stages"].get("MODEL") and entry["stages"]["MODEL"].get("status") == "DONE":
+                entry["status"] = "MODEL_DONE"
             else:
                 entry["status"] = "PENDING"
 

@@ -173,7 +173,7 @@ class ProbeRequest:
     probe_id: str
     run_id: str
     target: str
-    stage: str  # "A", "B", or "C"
+    stage: str  # "MODEL", "SW", or "HW"
     provider: str  # "LLMCompass" or "XSAI"
     reason: str
     requested_fields: List[str] = field(default_factory=list)

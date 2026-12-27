@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
+from diffperf.causal_graph import current_bottleneck_report
+
 EVIDENCE = (
     "oracle_expectation", "actual_observation", "observed_gap",
     "alternative_explanations", "hardware_mechanism", "hypothesis",
@@ -311,15 +313,31 @@ def _evidence_dir(iter_dir: Any, target: str) -> Path:
     return Path(iter_dir) / "hw_evidence" / digest(target.encode())
 
 
-def archive(iter_dir: Any, target: str, packet: Dict[str, Any]) -> Dict[str, Any]:
+def archive(
+    iter_dir: Any,
+    target: str,
+    packet: Dict[str, Any],
+    bottleneck_id: Optional[str] = None,
+) -> Dict[str, Any]:
     report = analyze(iter_dir, target, packet)
-    raw = json.dumps(packet, ensure_ascii=False, sort_keys=True, allow_nan=False).encode()
+    stored = dict(packet)
+    if bottleneck_id is not None:
+        bn = current_bottleneck_report(iter_dir, target)
+        _require(
+            bn is not None and bn["bottleneck_id"] == bottleneck_id,
+            "Invalid or stale bottleneck_id; run `hw-diagnose` first",
+        )
+        stored["bottleneck_id"] = bottleneck_id
+    raw = json.dumps(stored, ensure_ascii=False, sort_keys=True, allow_nan=False).encode()
     folder = _evidence_dir(iter_dir, target)
     folder.mkdir(parents=True, exist_ok=True)
     key = digest(raw)
     (folder / f"{key}.json").write_bytes(raw)
     (folder / "current").write_text(key)
-    return {**report, "evidence_id": key}
+    out = {**report, "evidence_id": key}
+    if stored.get("bottleneck_id"):
+        out["bottleneck_id"] = stored["bottleneck_id"]
+    return out
 
 
 def current(iter_dir: Any, target: str) -> Optional[Dict[str, Any]]:
@@ -327,11 +345,15 @@ def current(iter_dir: Any, target: str) -> Optional[Dict[str, Any]]:
     pointer = folder / "current"
     if not pointer.exists():
         return None
-    key = pointer.read_text()
+    key = pointer.read_text().strip()
     _require(len(key) == 64 and all(c in "0123456789abcdef" for c in key), "Invalid evidence ID")
     raw = (folder / f"{key}.json").read_bytes()
     _require(digest(raw) == key, "Evidence changed; re-import and review")
-    return {**analyze(iter_dir, target, json.loads(raw)), "evidence_id": key}
+    stored = json.loads(raw)
+    out = {**analyze(iter_dir, target, stored), "evidence_id": key}
+    if stored.get("bottleneck_id"):
+        out["bottleneck_id"] = stored["bottleneck_id"]
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -356,7 +378,7 @@ def validate_hw(result: Dict[str, Any]) -> None:
 
 
 def checked_review(iter_dir: Any, target: str, result: Dict[str, Any], approve: bool = False) -> Dict[str, Any]:
-    """Verify Stage C attribution against current paired dynamic evidence (and What-If if approve=True)."""
+    """Verify HW attribution against current paired dynamic evidence (and A5 bottleneck + What-If if approve=True)."""
     evidence = current(iter_dir, target)
     _require(
         evidence and result.get("evidence_id") == evidence["evidence_id"],
@@ -380,6 +402,15 @@ def checked_review(iter_dir: Any, target: str, result: Dict[str, Any], approve: 
         "Attribution exceeds measured support",
     )
     if approve:
+        bn = current_bottleneck_report(iter_dir, target)
+        _require(
+            bn is not None and bn.get("diagnosis") == "OPPORTUNITY_CONFIRMED",
+            "Approval requires an OPPORTUNITY_CONFIRMED A5 bottleneck report (run `hw-graph-diff` + `hw-diagnose`)",
+        )
+        _require(
+            result.get("bottleneck_id") == bn["bottleneck_id"],
+            "Approval requires matching bottleneck_id in HW review",
+        )
         _require(
             evidence["state"] == "REVIEWABLE"
             and finding["recommended_change"] == evidence["providers"]["model"]["what_if"]["change"],
@@ -388,11 +419,17 @@ def checked_review(iter_dir: Any, target: str, result: Dict[str, Any], approve: 
     return evidence
 
 
-def validate_stage_c(iter_dir: str, target: str, result: Dict[str, Any], remaining_gap: int) -> Dict[str, Any]:
-    """Full Stage C validation & evidence binding for ledger.record_stage_result."""
+def validate_hw_review(iter_dir: str, target: str, result: Dict[str, Any], remaining_gap: int) -> Dict[str, Any]:
+    """Full HW review validation & evidence/bottleneck binding for ledger.record_stage_result."""
     validate_hw(result)
     cleaned = dict(result)
     cleaned.pop("dynamic_evidence", None)
+    if cleaned.get("bottleneck_id"):
+        bn = current_bottleneck_report(iter_dir, target)
+        _require(
+            bn is not None and bn["bottleneck_id"] == cleaned["bottleneck_id"],
+            "Invalid or stale bottleneck_id",
+        )
     if cleaned.get("findings") or cleaned.get("delta_uarch_cycles"):
         cleaned["dynamic_evidence"] = checked_review(iter_dir, target, cleaned)
         _require(cleaned["delta_uarch_cycles"] <= max(0, remaining_gap), "HW attribution exceeds residual gap")
@@ -432,8 +469,9 @@ def render_hw_review_md(target_id: str, review: Dict[str, Any]) -> List[str]:
     if ev and ev.get("missing"):
         lines.append(f"- **Missing dynamic evidence**: {', '.join(ev['missing'])}")
     elif ev:
+        bn_str = f", bottleneck=`{review['bottleneck_id'][:12]}`" if review.get("bottleneck_id") else ""
         lines.append(
-            f"- **Evidence `{ev['evidence_id']}`** (`{ev['state']}`): "
+            f"- **Evidence `{ev['evidence_id']}`** (`{ev['state']}`{bn_str}): "
             f"ceiling={ev['opportunity_ceiling']} cyc, uncovered={ev['uncovered_cycles']} cyc, "
             f"predicted E2E saving={ev.get('predicted_saving', 'unknown')} cyc"
         )
@@ -461,10 +499,15 @@ def render_hw_review_md(target_id: str, review: Dict[str, Any]) -> List[str]:
             lines.append(f"- **{side}**: `{meta['revision']}` ({meta['source']})")
         scenario = ev["providers"]["model"].get("what_if")
         if scenario and "predicted_saving" in ev:
+            cadence = scenario.get("cadence_check")
+            cadence_str = f"; cadence: {cadence}" if cadence else ""
             lines.append(
                 f"- **What-If**: {scenario['change']} ({scenario['method']}; "
-                f"control: {scenario['control']}; uncertainty: {scenario['uncertainty']})"
+                f"control: {scenario['control']}; uncertainty: {scenario['uncertainty']}{cadence_str})"
             )
+        ref = ev["providers"]["model"].get("scoped_refinement")
+        if ref:
+            lines.append(f"- **Scoped Model Refinement**: {ref}")
 
     for h in review.get("hypotheses", []):
         lines.append(f"- **Hypothesis**: {h['hypothesis']} (probe: {h['verification_probe']}; reject if: {h['falsification_criteria']})")

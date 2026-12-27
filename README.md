@@ -1,33 +1,38 @@
 # DiffPerf Workflow
 
-**Agent-Assisted Differential Performance Analysis & SW ↔ HW Co-Design Workflow for XSAI**
+**Causal Differential Performance Analysis & SW ↔ HW Co-Design Framework for AICPU (XSAI)**
 
-A workflow that leverages agents to compare the oracle upper-bound model (`LLMCompass`) against XSAI RTL / hardware execution (`XSAI` / `xsai-env`), systematically attributing performance gaps and driving executor-decoupled **SW ↔ HW co-design** iterations.
+DiffPerf is an end-to-end performance analysis and optimization workflow for tightly coupled AICPU architectures (CPU + vector/matrix accelerators + shared memory). It replaces heuristic "guess-and-test" tuning with a deterministic, evidence-gated causal loop: **Full-Graph Target Selection ($A$ vs $O$) + Local Dual-Graph Root-Cause Diagnosis ($G_A$ vs $G_E$) + Probe-Free Paired Acceptance**.
 
 ---
 
-## Overview
+## Core Methodology
 
-When evaluating workloads (e.g., `llama.cpp` running `Qwen3-0.6B` prefill/decode) on XSAI (RISC-V + RVV + CUTE/AME matrix extension), the cycle gap (`Gap = Actual - Oracle`) comes from three distinct sources:
+DiffPerf bridges two scales using three reference representations:
 
-| Attribution Category | Co-Design Phase | Meaning | Action |
-| :--- | :---: | :--- | :--- |
-| `SW_OPTIMIZATION_GAP` | **SW Phase** | Suboptimal kernel implementation, mapping, tiling, packing, or vectorization in software | Optimize `llama.cpp` / runtime kernels (`sw_opt`) to lower `Actual` |
-| `MODEL_ALIGNMENT_GAP` | **SW & HW Phases** | Architectural/ISA/format or hardware-resource costs underestimated/omitted by the oracle | Calibrate `LLMCompass` iteratively (`model_sw_align` / `model_hw_align`) |
-| `UARCH_BOTTLENECK_GAP` | **HW Phase** | Microarchitectural contention or stalls (ports, banks, FIFO, DRAM) limiting performance | Fast path: reconcile gaps, test alternatives, target counters, evaluate What-If; Slow path (approval-gated): XSAI RTL optimization (`hw_opt`), then return to SW Phase |
+| Reference | Meaning & Source | Scale | Primary Purpose |
+| :--- | :--- | :--- | :--- |
+| **Oracle ($O$)** | `LLMCompass` lightweight architectural model (ideal mapping) | Full-graph operator DAG | Rank E2E headroom & select Top-1 target (`S1–S2`) |
+| **Expected ($E$)** | Local Expected Execution Dependency Graph $G_E$ (fixed SW mapping, real data deps, fixed HW resources) | Targeted program fragment | Establish legal reference execution under fixed resources (`HW/analyze` A2) |
+| **Actual ($A$)** | RTL measurement & same-definition transaction graph $G_A$ (transaction lifecycle `FID`/`RID` tracking + time-proportional attribution) | Full-graph / Local fragment | Expose real dependencies, resource contention, and completion timing (`HW/analyze` A3) |
 
-**Core principle:** *Alternate **SW ↔ HW Co-Design** per operator with evidence-driven model calibration, two-level exit conditions, and fixed-round global re-ranking.*
+Under the same timing boundary, the E2E cycle gap splits cleanly into:
 
-- **HW Guardrails & Dynamic Evidence** (see [`HW_EVIDENCE.md`](HW_EVIDENCE.md)):
-  - **Fixed architecture**: Treat cache capacity, bank counts, PE geometry, bus widths, and peak bandwidth as fixed design inputs; match Oracle to build evidence first (`model_hw_align`) and exclude capacity probes, peak-BW microbenchmarks, or resource resizing.
-  - **Paired dynamic gate**: Run `audit-context --stage HW` (`gap_review`), plan/import paired RTL + model window exports via `hw-evidence`, and require a snapshot-bound `REVIEWABLE` `evidence_id` before unlocking `hw_opt`.
+$$T_{\text{Actual}} - T_{\text{Oracle}} = \underbrace{(T_{\text{Expected}} - T_{\text{Oracle}})}_{\text{Current SW mapping \& necessary constraints}} + \underbrace{(T_{\text{Actual}} - T_{\text{Expected}})}_{\text{Deviation from expected execution (HW/analyze focus)}}$$
 
-### Hybrid Architecture: Deterministic Engine + Pluggable Executors + Agent Orchestration
+All gaps are strictly conserved across four attribution buckets (`MODEL_ALIGNMENT_GAP`, `SW_OPTIMIZATION_GAP`, `UARCH_BOTTLENECK_GAP`, and `RESIDUAL`); anything without verified evidence stays in `RESIDUAL`.
 
-- **Deterministic Python Engine (`diffperf/`)**: Contract ingestion, conservation checks, 2-stream (`matrix` + `vector`) DAG What-If critical-path ranking, SW ↔ HW co-design loop state machine (`opt_loop.py`), cross-iteration diffs, and concise Markdown reports.
-- **Pluggable Target Executors (`executors/`)**: Completely decoupled from the generic loop via the 3-method `BaseExecutor` interface (`preflight`, `build_and_verify`, `measure`), e.g. `executors/xsai_pldm_z1.py` (llama.cpp build → full-system gcpt.bin upload → NEMU correctness → Palladium Z1 measurement).
-- **Agent Orchestration (`SKILL.md` + `workflows/`)**: Delegates cross-repository auditing and code optimization to schema-enforced Agents (`SW Co-Design Auditor` & `HW Co-Design Auditor`).
-- **On-Demand Probing (`ProbeRequest` / `ProbeResult`)**: When sub-stage profiles or PMU/RTL counters are missing, pauses (`BLOCKED_ON_DATA`), emits a structured probe request, and resumes once new evidence is attached.
+### End-to-End Closed Loop (S1–S5)
+
+- **S1 · Cold-Start Alignment (`ingest`)**: Aligns `LLMCompass` (`oracle_snapshot.json`) and `XSAI` (`actual_snapshot.json` / logs) onto a validated 1-to-1 runtime DAG with cycle conservation checks.
+- **S2 · E2E Impact Ranking (`rank`)**: Computes both serial headroom and 2-stream (`matrix` + `vector`) asynchronous DAG What-If makespan reduction, aggregating shared kernel families to prevent double-counting.
+- **S3-SW · Software Analysis & Optimization**: Verifies execution path/flags/tiling, collects sub-stage profiles on demand (`ProbeRequest`), runs atomic `sw_opt` iterations, and calibrates unavoidable ISA/format costs (`model_sw_align`).
+- **S3-HW · Causal Hardware Analysis (`HW/analyze` A1–A5) & Optimization (`HW/optimization` O1–O5)**:
+  - **Fixed-Architecture Rule**: Core count, PE geometry, cache capacity, bank counts, bus widths, and peak BW are fixed design inputs. Resource resizing, architecture sweeps, and standalone capacity/peak-BW microbenchmarks are excluded.
+  - **`HW/analyze` (A1–A5)**: Aligns $G_E$ and $G_A$ via `work_key` and transaction lifecycle/resource IDs (`FID`/`RID`) using `hw-graph-diff`, runs confluence latest-permission timing (preserving joint controlling predecessors and split/merge/replay work conservation), executes the A4 decision tree (predecessor switches vs. originating $\Delta\delta > 0$ vs. pass-through $\Delta\delta = 0$ vs. slack-absorbed $\Delta\delta < 0$), reconciles dependency-split time-proportional cycle attribution, checks closed-loop replay (`hw-replay`), and records an A5 diagnosis (`NEED_DATA` / `CONSTRAINT_BOUND` / `LOCALIZED` / `OPPORTUNITY_CONFIRMED`) via `hw-diagnose`.
+  - **`HW/optimization` (O1–O5)**: Only unlocked after an `OPPORTUNITY_CONFIRMED` bottleneck report (`bottleneck_id`) AND `REVIEWABLE` paired candidate evidence (`hw-evidence`: 4-level nested joint cycles `demand >= blocked >= actionable >= exposed` + closed-loop `what_if` meeting `--hw-min-gain-pct`) plus human `--approve-hw`. Implementations run on a probe-free RTL baseline with clean-binary triple acceptance (functional pass + target cycles strictly decrease + E2E gain $\ge$ threshold). On failure (O5), intermediate metrics guide returning to O1 or revisiting A5 (`--back-to-analyze`).
+- **S4 · Unified Iterative Ledger & Report (`iterate` / `report`)**: Zero-duplication `runs/<run_id>/iterations/iter_NNN_<tag>/` layout with cross-iteration diffs, `0.1 Optimization Impact`, dual-graph diagnosis summaries, and `OPEN` probe tracking.
+- **S5 · Executor-Decoupled Co-Design Loop (`loop`)**: Orchestrates `SW` ↔ `HW/analyze` ↔ `HW/optimization` with two-level exit conditions, fixed-round global re-ranking, and pluggable `BaseExecutor` plugins (`preflight`, `build_and_verify`, `measure`).
 
 ---
 
@@ -36,106 +41,132 @@ When evaluating workloads (e.g., `llama.cpp` running `Qwen3-0.6B` prefill/decode
 ```text
 DiffPerf-Workflow/
 ├── README.md                  # Project overview and usage guide
-├── DESIGN.md                  # Detailed methodology and architecture design
-├── SKILL.md                   # Agent skill specification for interactive use
-├── diffperf/                  # Deterministic core engine (Python stdlib only)
-│   ├── schema.py              # JSON contracts (Oracle/Actual Snapshot, Probe, Ledger)
-│   ├── adapters.py            # Adapters for XSAI logs and comparison CSVs
-│   ├── ingest.py              # Step 1: Dual-provider contract alignment & DAG validation
-│   ├── ranker.py              # Step 2: Serial & 2-stream async DAG What-If E2E ranking
-│   ├── audit_guides.py        # Step 3: SW/HW co-design checklists & agent output schemas
-│   ├── ledger.py              # Step 4: Attribution ledger, iterations, diffs, concise report
-│   ├── opt_loop.py            # Step 5: Generic executor-decoupled SW <-> HW co-design loop
-│   ├── render_graph_svg.py    # Runtime DAG visualization helper
-│   └── cli.py                 # CLI entrypoint (`python3 -m diffperf`)
-├── executors/                 # Pluggable hardware/simulator executors
+├── DESIGN.md                  # Global methodology and S1–S5 architecture blueprint
+├── HW_FLOW.md                 # Authoritative S3-HW causal graph, A1–A5, O1–O5 & CLI manual
+├── SKILL.md                   # Agent operational specification
+├── diffperf/                  # Deterministic core engine (Python 3.9+ stdlib only)
+│   ├── schema.py              # Dual-provider snapshot & ProbeRequest contracts
+│   ├── adapters.py            # XSAI log / comparison CSV adapters
+│   ├── ingest.py              # S1 · Dual-provider DAG alignment & conservation validation
+│   ├── ranker.py              # S2 · Serial & 2-stream async DAG What-If E2E ranking
+│   ├── causal_graph.py        # S3-HW (A1–A5) · Dual-graph G_E/G_A diff, time attribution, replay & bottleneck archive
+│   ├── hw_evidence.py         # S3-HW (O2) · Gap reconciliation, 4-level joint evidence & ROI gating
+│   ├── audit_guides.py        # S3 · MODEL / SW / HW checklists, schemas & audit-context builder
+│   ├── ledger.py              # S4 · Attribution ledger, iterations, diffs & Markdown reporting
+│   ├── opt_loop.py            # S5 · Executor-decoupled SW <-> HW/analyze <-> HW/optimization loop
+│   ├── render_graph_svg.py    # Runtime DAG SVG visualization helper
+│   └── cli.py                 # Unified CLI (`python3 -m diffperf`)
+├── executors/                 # Pluggable hardware/simulator executors (BaseExecutor plugins)
 │   ├── xsai_pldm_z1.py        # XSAI llama.cpp -> NEMU verify -> Palladium Z1 executor
-│   └── xsai_pldm_z1.json      # Scenario configuration
+│   ├── xsai_pldm_z1.json      # Scenario configuration
+│   └── xsai_pldm_rtl.py       # XSAI RTL verilog -> Z1 pldm-build & measurement executor
 ├── workflows/                 # Multi-agent orchestration (`run_workflow`)
-│   ├── diffperf_analyze.py    # Automated SW <-> HW co-design audit pipeline
-│   └── workflow.json          # Workflow input argument schema
-├── runs/                      # Persisted unified iterative runs (`iterations/iter_NNN_*`)
-└── tests/                     # Unit tests (`test_diffperf.py`, `test_opt_loop.py`)
+│   ├── diffperf_analyze.py    # Automated S3 SW / HW co-design auditor pipeline
+│   └── workflow.json          # Workflow argument schema
+├── runs/                      # Persisted iterative runs (`iterations/iter_NNN_*`)
+└── tests/                     # Automated unit & causal-graph verification suite
+    ├── test_causal_graph.py   # All 8 HW_FLOW.md §4.2 verification scenarios + CLI tests
+    ├── test_hw_evidence.py    # Gap reconciliation, 4-level joint evidence & bottleneck gating tests
+    └── test_opt_loop.py       # SW <-> HW/analyze <-> HW/optimization loop & triple-acceptance tests
 ```
 
 ---
 
-## Quick Start & Usage
+## Quick Start & CLI Reference
 
-Run all commands from `DiffPerf-Workflow/` (requires Python 3.9+, stdlib only for the core engine).
+Run all commands from `DiffPerf-Workflow/` (Python 3.9+, zero third-party dependencies for `diffperf/`).
 
-### 1. Analysis & Iterative Tracking
+### 1. S1–S2: Cold-Start Alignment & E2E Ranking
 
 ```bash
-# Step 1: Adapt XSAI log (or CSV) and align Oracle + Actual contracts onto the runtime DAG
 python3 -m diffperf adapt-xsai-log --log <path/to/xsai.log> --run-id <run_id>
 python3 -m diffperf ingest --run-id <run_id>
+python3 -m diffperf rank   --run-id <run_id> --top 10
+```
 
-# Step 2: Rank kernel families and categories by Serial & 2-Stream Async E2E impact
-python3 -m diffperf rank --run-id <run_id> --top 10
+### 2. S3-SW: Audit Context, Probes & Attribution
 
-# Step 3: Export SW/HW co-design audit context & record structured findings
+```bash
+# Export self-contained audit context (stage: MODEL | SW | HW)
 python3 -m diffperf audit-context --run-id <run_id> --target <target_id> --stage SW
-python3 -m diffperf record --run-id <run_id> --target <target_id> --stage B --result <result.json>
 
-# Step 4: Advance an existing run in-place (auto-renders `0.1 Optimization Impact`)
+# Record structured attribution result into ledger.json
+python3 -m diffperf record --run-id <run_id> --target <target_id> --stage SW --result <result.json>
+
+# Issue & fulfill on-demand probes when sub-stage profiles or traces are missing
+python3 -m diffperf request-probe --run-id <run_id> --target <target_id> --stage SW --provider XSAI --spec <spec.json>
+python3 -m diffperf attach-probe  --run-id <run_id> --probe-id <probe_id> --result <res.json>
+```
+
+### 3. S3-HW: Dual-Graph Diagnosis (`HW/analyze`) & Candidate Gating (`HW/optimization`)
+
+```bash
+# A1–A3: Export context & generate paired G_E (LLMCompass) / G_A (XSAI) probe templates
+python3 -m diffperf audit-context --run-id <run_id> --target <target_id> --stage HW > context.json
+python3 -m diffperf hw-graph-diff --run-id <run_id> --target <target_id> --plan "<fragment_desc>" > graph_plan.json
+
+# A4: Align & diff Expected (G_E) vs Actual (G_A) execution dependency graphs
+python3 -m diffperf hw-graph-diff --run-id <run_id> --target <target_id> \
+  --expected <ge.json|@probe_id> --actual <ga.json|@probe_id>
+
+# A5: Run closed-loop DAG candidate replay (detects bottleneck shifts) & archive Bottleneck Report
+python3 -m diffperf hw-replay   --run-id <run_id> --target <target_id> --changes <changes.json>
+python3 -m diffperf hw-diagnose --run-id <run_id> --target <target_id> --report <bottleneck_report.json>
+
+# O1–O2: Pair 4-level joint RTL & model candidate evidence bound to confirmed bottleneck_id
+python3 -m diffperf hw-evidence --run-id <run_id> --target <target_id> --plan "<hypothesis>" > cand_plan.json
+python3 -m diffperf hw-evidence --run-id <run_id> --target <target_id> \
+  --rtl <rtl.json|@probe_id> --model <model.json|@probe_id> --bottleneck-id <bottleneck_id>
+
+# Record HW review & refresh report
+python3 -m diffperf record --run-id <run_id> --target <target_id> --stage HW --result <review.json>
+python3 -m diffperf report --run-id <run_id>
+```
+
+### 4. S4–S5: In-Place Iteration & Automated SW ↔ HW Co-Design Loop
+
+```bash
+# Advance an existing run in-place (auto-renders `0.1 Optimization Impact`)
 python3 -m diffperf iterate \
   --run-id <run_id> --log <new_xsai.log> --kind sw_opt --tag <tag> \
   --note "<summary>" --applied "<prior recommendation>" --focus-target <target_id>
 
-python3 -m diffperf report --run-id <run_id>
-python3 -m diffperf diff --base <run_v1> --curr <run_v2>
-```
-
-### 2. Automated SW ↔ HW Co-Design Loop
-
-```bash
-# Initialize loop on an existing or new run with a pluggable executor
+# Initialize & preflight automated co-design loop
 python3 -m diffperf loop init \
   --run-id <run_id> \
   --executor executors/xsai_pldm_z1.py:XsaiPldmZ1Executor \
   --config executors/xsai_pldm_z1.json \
-  --source-repo /nfs/home/cailuoshan/AIPerfAnalysis/xsai-env/software/llama.cpp \
-  --max-hours 24 --gap-pct 10 --phase-max-trials 3 --max-no-gain-streak 2 --rerank-every-rounds 2
+  --source-repo "$LLAMA_CPP_ROOT" \
+  --max-hours 24 --gap-pct 10 --hw-min-gain-pct 1.0 \
+  --phase-max-trials 3 --max-no-gain-streak 2 --rerank-every-rounds 2
 
-# Read-only preflight (checks repo, run state, and Z1 connectivity without launching a job)
 python3 -m diffperf loop preflight --run-id <run_id>
+python3 -m diffperf loop status    --run-id <run_id>
 
-# Check status, two-level exit/phase recommendations, and active target backlog
-python3 -m diffperf loop status --run-id <run_id>
-
-# Run one atomic step (verify -> measure -> accept & commit OR rollback; or model calibration)
+# Execute one atomic step (sw_opt | model_sw_align | model_hw_align | hw_opt)
 python3 -m diffperf loop step --run-id <run_id> --action-type sw_opt --summary "<change>"
 python3 -m diffperf loop step --run-id <run_id> --action-type model_sw_align --oracle <new.json> --summary "<cal>"
 
-# Advance phase (SW -> HW/fast -> [optional --approve-hw -> HW/slow] -> SW) or switch target
+# Phase transitions: SW -> HW/analyze -> HW/optimization [--approve-hw] -> SW
+# O5 failure attribution: HW/optimization -> HW/analyze [--back-to-analyze]
 python3 -m diffperf loop next-phase --run-id <run_id> --note "<summary>"
+python3 -m diffperf loop next-phase --run-id <run_id> --approve-hw --note "<approved candidate>"
+python3 -m diffperf loop next-phase --run-id <run_id> --back-to-analyze --note "O5: intermediate metrics improved, downstream unresponsive"
 python3 -m diffperf loop switch-target --run-id <run_id>
 ```
 
-### 3. Running Unit Tests
+### 5. Offline Verification Suite
+
+Run the full offline test suite (including all 8 synthetic causal-graph verification benchmarks from [`HW_FLOW.md#4.2`](HW_FLOW.md#42-分析方法正确性验证基准待自动化测试套件)):
 
 ```bash
-python3 -m unittest discover -s tests -v
+python3 -B -m unittest discover -s tests -v
 ```
 
 ---
 
 ## Documentation
 
-- [`DESIGN.md`](DESIGN.md) — Full methodology, DAG What-If formulation, SW ↔ HW co-design loop, and decoupled executor architecture.
-- [`SKILL.md`](SKILL.md) — Agent operational rules, unified iterative layout, co-design commands, and XSAI AME optimization guardrails.
-- [`HW_EVIDENCE.md`](HW_EVIDENCE.md) — Step 3 HW fixed-architecture guardrails, paired RTL/model dynamic evidence contract, and RTL approval gating.
-
-### Building a Z1 RTL Candidate
-
-Load the `xsai-env` toolchain and run from the workflow root (use a new remote directory per candidate so the baseline Z1 build stays intact for controls):
-
-```bash
-python3 -m executors.xsai_pldm_rtl /nfs/home/USER/XSAI-TAG runs/CASE/trials/TAG/rtl
-# Resume monitoring after a disconnect:
-python3 -m executors.xsai_pldm_rtl /nfs/home/USER/XSAI-TAG runs/CASE/trials/TAG/rtl --resume
-```
-
-- **Build flow**: Runs local `sim-verilog`, archives the XSAI tree (including hidden files & symlinks), transfers via SFTP with SHA-256 verification, and starts remote `pldm-build` (full log stays on Z1; local dir keeps manifest + tail log). Use a clean local tree and regenerate `SimTop` after flag changes.
-- **OptLoop integration**: Select `executors/xsai_pldm_rtl.py:XsaiRtlExecutor` with the Z1 config and XSAI hardware repo. Set `ggml_ame_log=0` to keep profile counters without verbose logging. Reuse the same NEMU-verified binary across baseline and candidate RTL directories for paired measurements.
+- [`DESIGN.md`](DESIGN.md) — End-to-end causal differential methodology, S1–S5 closed loop, and tool architecture.
+- [`HW_FLOW.md`](HW_FLOW.md) — Execution dependency graph spec (transaction lifecycle tracking & time-proportional attribution), `HW/analyze` (A1–A5), `HW/optimization` (O1–O5), verification benchmarks, and CLI approval rules.
+- [`SKILL.md`](SKILL.md) — Agent operational rules, unified layout, and XSAI AME guardrails.

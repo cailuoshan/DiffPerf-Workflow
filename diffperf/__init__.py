@@ -1,3 +1,3 @@
-"""DiffPerf: Performance gap attribution framework between Oracle (LLMCompass) and Actual (XSAI)."""
+"""DiffPerf: Causal differential performance analysis & SW <-> HW co-design framework for AICPU."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
