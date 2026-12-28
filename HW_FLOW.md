@@ -64,6 +64,19 @@
 2. 按差额拍数比较。已有同口径 Expected 时，区分 Actual − Expected 与 Expected − Oracle。否则用 `gap_review.ranked_gaps` 中的 Actual − Serial Oracle 初筛。它可能只有节点级数据。`estimated_nodes` 是分摊值，`substage_cycles` 是原始计数，均不能直接证明子阶段差额。
 3. 比较领先阶段的并行遮蔽、等待和下游完成时间，优先追踪传到算子终点的最大差额，说明为何选它。若数据无法区分候选，先补采能区分它们的阶段边界，再对选中阶段和相邻依赖建图。已有局部图不能代替这一步。
 
+**按问题选择观测层级**。L0 用整体计时和热点确定窗口。L1 用已有部件事件重建事务，核对工作量、握手及完成点。只有仍会改变结论的缺边才进入 L2。
+
+向量路径可在 XSAI 构建时选择 `PLDM_TRACE_TABLES=VecExecTrace`，按同一构建的 manifest 解码连续短窗。保留原始事件，避免只保留同一 uopIdx 的首次出现。
+
+```bash
+python3 -m diffperf.vector_trace trace.db --events uops.jsonl > vector.json
+python3 -m diffperf attach-probe --run-id "$run" --probe-id "$probe" --result vector.json
+```
+
+将摘要挂到对应的 XSAI HW 请求，逐微操作明细用于建图。`producers` 仅列出同拍结果与 WB 就绪上升沿唯一匹配的向量或 v0 前驱。缺失匹配不代表没有依赖。先检查覆盖率和重试，再沿物理寄存器、就绪变化和实际握手追到下游。队列驻留时间允许重叠，不能作为收益相加。
+
+A5 仍有竞争解释时，用已有 `request-probe` 登记 L2。用 `reason` 写清假设、反例及各自预期，`requested_fields` 只列缺失信号、关联键和触发窗口。仅在隔离副本加入临时表，保存补丁与 manifest，复核基线计时和丢包后再用 `attach-probe` 回填。证据不足保持 `NEED_DATA`。验收镜像移除临时表并关闭 L1。
+
 ### 2.1 A4 诊断决策树与时间偏移法则
 
 对 $G_E$ 与 $G_A$ 的共同事件 $v$（均以各自窗口起点为第 0 拍），定义时间偏移 $\delta(v) = t_A(v) - t_E(v)$。区间 $u \to v$ 的**新增差距**为 $\Delta\delta(u,v) = \delta(v) - \delta(u)$：

@@ -11,7 +11,7 @@ from diffperf.causal_graph import (
 from diffperf.hw_evidence import EVIDENCE, reconcile
 
 HW_ANALYZE_STEPS = (
-    "A1 (Whole target first): align work units and the measured target boundary in gap_review. Compare disjoint stages "
+    "A1 / L0 (Whole target first): align work units and the measured target boundary in gap_review. Compare disjoint stages "
     "by signed cycle gap, not slowdown ratio or trace availability. Use Actual - Expected when aligned, "
     "otherwise Actual - Serial Oracle only for screening. Weighted splits and busy time are not measured gaps.",
     "Before A2, explain which large gap reaches target completion and why it outranks alternatives. "
@@ -19,7 +19,12 @@ HW_ANALYZE_STEPS = (
     "and request missing stage timings if undecidable.",
     "A2 (Build Expected Graph G_E): recover dynamic ops & data dependencies from the real binary under fixed HW resources (scoped temporary overlay only; never feed back-pressured RTL ready signals into G_E).",
     "A3 (Rebuild Actual Graph G_A): instrument/trace the same events, work keys, and transaction lifecycle/resource IDs (FID/RID + generations) on an ephemeral probe branch; preserve split/merge/replay without double-counting effective work.",
+    "L1: reuse component events in the selected window. For RVV, run diffperf.vector_trace on VecExecTrace "
+    "and check coverage, physical tags, readiness, accepted transfers and retirement. Keep ambiguous joins unknown.",
     "A4 (Dual-Graph Alignment & Critical-Path Diff): run `hw-graph-diff` to compare T_A vs T_E, detect controlling-predecessor switches, isolate originating Δδ>0 segments from pass-through Δδ=0 and slack-absorbed Δδ<0, and reconcile time-proportional cycle attribution.",
+    "A5 / L2: if competing causes remain, request only distinguishing signals, trigger and expected outcomes "
+    "via request-probe. Instrument an isolated build, attach the result, verify unchanged timing and remove "
+    "temporary hooks before acceptance. Use NEED_DATA if the causal edge remains unresolved.",
     "A5 (Causal Verification & Bottleneck Report): verify G_E legality, rule out competing explanations (and run `hw-replay` closed-loop check), then record `hw-diagnose` conclusion (NEED_DATA / CONSTRAINT_BOUND / LOCALIZED / OPPORTUNITY_CONFIRMED).",
 )
 
