@@ -11,7 +11,12 @@ from diffperf.causal_graph import (
 from diffperf.hw_evidence import EVIDENCE, reconcile
 
 HW_ANALYZE_STEPS = (
-    "A1 (Select Fragment & Endpoint): reconcile signed Actual - Serial Oracle via `gap_review` without summing nested counters; fix the target sub-stage, work units, and completion event (first result / steady-state cadence / tail drain).",
+    "A1 (Whole target first): align work units and the measured target boundary in gap_review. Compare disjoint stages "
+    "by signed cycle gap, not slowdown ratio or trace availability. Use Actual - Expected when aligned, "
+    "otherwise Actual - Serial Oracle only for screening. Weighted splits and busy time are not measured gaps.",
+    "Before A2, explain which large gap reaches target completion and why it outranks alternatives. "
+    "Check overlap, define completion (first result, cadence or drain), include adjacent dependencies, "
+    "and request missing stage timings if undecidable.",
     "A2 (Build Expected Graph G_E): recover dynamic ops & data dependencies from the real binary under fixed HW resources (scoped temporary overlay only; never feed back-pressured RTL ready signals into G_E).",
     "A3 (Rebuild Actual Graph G_A): instrument/trace the same events, work keys, and transaction lifecycle/resource IDs (FID/RID + generations) on an ephemeral probe branch; preserve split/merge/replay without double-counting effective work.",
     "A4 (Dual-Graph Alignment & Critical-Path Diff): run `hw-graph-diff` to compare T_A vs T_E, detect controlling-predecessor switches, isolate originating Δδ>0 segments from pass-through Δδ=0 and slack-absorbed Δδ<0, and reconcile time-proportional cycle attribution.",
@@ -81,7 +86,7 @@ STAGE_GUIDES: Dict[str, Dict[str, Any]] = {
         "primary_provider": "XSAI",
         "allowed_actions": ["probe_hw", "model_hw_align", "hw_graph_diff", "hw_diagnose", "hw_evidence", "hw_opt"],
         "subphases": {
-            "analyze": "HW/analyze (A1-A5): Select fragment -> Build G_E & G_A -> Dual-graph diff -> Verify legality & record Bottleneck Report.",
+            "analyze": "HW/analyze (A1-A5): Compare whole-target stage gaps -> Select exposed gap -> Build G_E & G_A -> Dual-graph diff -> Verify legality & record Bottleneck Report.",
             "optimization": "HW/optimization (O1-O5): Derive candidates -> Closed-loop forecast & approval -> Probe-free RTL impl + Verilator smoke -> Paired triple acceptance -> O5 attribution.",
         },
         "checklist": [
@@ -214,10 +219,27 @@ CAUSAL_GRAPH_PLAN = {
     "time_attribution_categories": list(TIME_ATTRIBUTION_CATEGORIES),
     "diagnosis_conclusions": list(DIAGNOSIS_CONCLUSIONS),
     "next": (
-        "Collect paired G_E (LLMCompass) and G_A (XSAI) execution graphs with FID/RID & work_key; "
+        "Compare stage gaps across the target first. Collect paired G_E (LLMCompass) and G_A (XSAI) execution graphs with FID/RID & work_key; "
         "run `hw-graph-diff`, optionally `hw-replay`, then record A5 conclusion via `hw-diagnose`."
     ),
 }
+
+
+def _hw_gap_review(nodes, profile, records, oracle):
+    review = reconcile(nodes, profile, records, oracle)
+    # Ingest splits fused times across nodes. Keep the original counters for A1.
+    categories = {n.get("source_category") for n in nodes}
+    review["substage_cycles"] = {
+        r["name"]: r["substage_cycles"] for r in records
+        if r["name"] in categories and r.get("substage_cycles")
+    }
+    review["estimated_nodes"] = [n["name"] for n in nodes if n.get("is_disaggregated_from_category")]
+    if "rows" in review:
+        gaps = {r["label"]: r["difference"] for r in review["rows"] if r["oracle"] is not None}
+    else:
+        gaps = {k: v for k, v in review["node_gaps"].items() if k not in review["estimated_nodes"]}
+    review["ranked_gaps"] = sorted(gaps.items(), key=lambda item: -item[1])
+    return review
 
 
 def build_audit_context(
@@ -266,7 +288,7 @@ def build_audit_context(
         "member_node_details": member_details,
         **(
             {
-                "gap_review": reconcile(
+                "gap_review": _hw_gap_review(
                     member_details,
                     snapshot_dict.get("actual_metadata", {}).get("ame_profile"),
                     actual_records,
