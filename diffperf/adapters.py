@@ -253,6 +253,10 @@ def adapt_xsai_log(
     with open(abs_log, "r", encoding="utf-8", errors="replace") as f:
         text = f.read()
 
+    if "llama-bench-am Qwen3-" in text or "AM_OP begin=" in text:
+        from diffperf.bench_am import parse_am
+        return parse_am(text, run_id, source_label or abs_log)
+
     # Launch command & GGML_AME_* environment flags
     cmd_m = re.search(r"(/bin/llama-bench[^\r\n]+)", text)
     cmd_str = cmd_m.group(1).strip() if cmd_m else ""

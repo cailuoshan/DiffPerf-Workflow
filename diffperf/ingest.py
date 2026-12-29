@@ -55,6 +55,12 @@ def align_snapshots(
     if not actual.records:
         raise ValueError("ActualSnapshot contains no records.")
 
+    geometry = oracle.metadata.get("matrix_reg")
+    firmware = actual.metadata.get("FIRMWARE")
+    if geometry and firmware and (int(firmware["rows"]), int(firmware["row_bytes"])) != (
+        geometry["tensor_mn"], geometry["tensor_k_byte"]
+    ):
+        raise ValueError("AM firmware and Oracle matrix register geometry differ")
     topo_order = _check_dag_acyclic(oracle.nodes)
     oracle_map: Dict[str, OracleNodeRecord] = {n.name: n for n in oracle.nodes}
 
