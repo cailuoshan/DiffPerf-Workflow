@@ -104,4 +104,7 @@ log(out.strip())
 phase("Generate Concise Report")
 rep_out = run_cli("report", "--run-id", run_id)
 log(rep_out.strip())
+if active_phase == "HW" and result["status"] == "DONE":
+    phase("Remove temporary trace data after reporting")
+    log(run_cli("cleanup", "--run-id", run_id, "--iteration", os.path.basename(active_dir), "--apply").strip())
 print(json.dumps({"run_id": run_id, "target": target, "phase": active_phase, "result": result}, indent=2, ensure_ascii=False))

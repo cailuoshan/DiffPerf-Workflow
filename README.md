@@ -57,9 +57,6 @@ DiffPerf-Workflow/
 │   ├── render_graph_svg.py    # Runtime DAG SVG visualization helper
 │   └── cli.py                 # Unified CLI (`python3 -m diffperf`)
 ├── executors/                 # Pluggable hardware/simulator executors (BaseExecutor plugins)
-│   ├── xsai_pldm_z1.py        # llama-bench-am PP256 -> NEMU verify -> Palladium Z1 executor
-│   ├── xsai_pldm_z1.json      # Scenario configuration
-│   └── xsai_pldm_rtl.py       # XSAI RTL verilog -> Z1 pldm-build & measurement executor
 ├── workflows/                 # Multi-agent orchestration (`run_workflow`)
 │   ├── diffperf_analyze.py    # Automated S3 SW / HW co-design auditor pipeline
 │   └── workflow.json          # Workflow argument schema
@@ -123,20 +120,6 @@ python3 -m diffperf record --run-id <run_id> --target <target_id> --stage HW --r
 python3 -m diffperf report --run-id <run_id>
 ```
 
-### Palladium Z1 completion for llama-bench-am
-
-The Z1 executor passes `+am-auto-exit`. Build the database from a fresh
-directory uploaded by `xsai-env/scripts/build-and-upload-xsai-pldm.sh`.
-The uploader inserts `scripts/am-auto-exit.svh` into the remote copy of
-`DifftestEndpoint.sv`. Existing databases require a new `make pldm-build`.
-The monitor is disabled unless the run supplies the flag.
-
-After the AM runtime prints a complete `Exit with code = 0` line, the
-testbench prints `AM_AUTO_EXIT success cycles=...` and calls `$finish`.
-Nonzero codes trigger `$fatal`. The cycle count at exit includes setup and
-validation. Use the layer's `MEASURE` record for performance comparisons.
-The executor rejects cycle-limit exits even if the guest printed PASS.
-
 ### 4. S4–S5: In-Place Iteration & Automated SW ↔ HW Co-Design Loop
 
 ```bash
@@ -148,9 +131,8 @@ python3 -m diffperf iterate \
 # Initialize & preflight automated co-design loop
 python3 -m diffperf loop init \
   --run-id <run_id> \
-  --executor executors/xsai_pldm_z1.py:XsaiPldmZ1Executor \
-  --config executors/xsai_pldm_z1.json \
-  --source-repo "$LLAMA_CPP_ROOT" \
+  --executor "$SW_EXECUTOR" --config "$SW_CONFIG" --source-repo "$SW_REPO" \
+  --hw-executor "$HW_EXECUTOR" --hw-config "$HW_CONFIG" --hw-source-repo "$HW_REPO" \
   --max-hours 24 --gap-pct 10 --hw-min-gain-pct 1.0 \
   --phase-max-trials 3 --max-no-gain-streak 2 --rerank-every-rounds 2
 

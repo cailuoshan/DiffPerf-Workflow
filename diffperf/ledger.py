@@ -973,6 +973,9 @@ def iterate_run(
     )
     generate_report_md(run_dir, top_k=6)
 
+    # The previous iteration is archived. The new one may still need its probes.
+    from diffperf.cleanup import finish
+    finish(run_dir, "iterations", prev_iter_id)
     return {
         "case_id": run_id,
         "iter_id": iter_id,

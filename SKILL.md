@@ -12,6 +12,8 @@ description: >-
 
 `DiffPerf-Workflow` implements **Full-Graph Target Selection (Oracle vs Actual) + Local Dual-Graph Causal Diagnosis ($G_E$ vs $G_A$) + Evidence-Gated Verification** (see [`DESIGN.md`](DESIGN.md) and [`HW_FLOW.md`](HW_FLOW.md)).
 
+Use the standard commands and configuration in `executors/` for all runs. Extend the executor if a capability is missing.
+
 ## Core Principles
 
 1. **Deterministic math in Python, semantic reasoning in Agents**: Always use `python3 -m diffperf` for ingestion, DAG What-If ranking, dual-graph causal diff (`hw-graph-diff`), closed-loop replay (`hw-replay`), bottleneck archival (`hw-diagnose`), paired candidate gating (`hw-evidence`), ledger updates, and reporting.
@@ -83,6 +85,19 @@ python3 -m diffperf loop step       --run-id <run_id> --action-type sw_opt --sum
 python3 -m diffperf loop next-phase --run-id <run_id> [--approve-hw | --back-to-analyze] --note "<summary>"
 python3 -m diffperf loop switch-target --run-id <run_id>
 ```
+
+## Trace cleanup
+
+1. Store captures under the owning iteration or trial in `trace/` or `raw/`. Before cleanup, save the decision, patches, logs, summaries, representative samples and replay evidence. Link reports to those files.
+2. For shared, unfinished or failed analysis, place `.keep-trace` in the capture directory before automatic cleanup. Remove it only after the last reader finishes. Cleanup defers while any target is blocked or waiting to resume.
+3. The HW workflow cleans up after a successful DONE report. The loop cleans measured trials after acceptance or rejection, and `iterate` closes the previous iteration. Before exiting a manual or final round, check `trace-cleanup.jsonl` and clear any remaining temporary captures. Use `--trial "$TRIAL"` in place of `--iteration "$ITER"` for a measured trial.
+
+```bash
+python3 -m diffperf cleanup --run-id "$RUN" --iteration "$ITER"
+python3 -m diffperf cleanup --run-id "$RUN" --iteration "$ITER" --apply
+```
+
+The first command previews the files. The second removes raw traces and decoded intermediates listed in [cleanup.py](diffperf/cleanup.py). Repeating a full trace analysis requires a new capture.
 
 ## Automated Multi-Agent Orchestration
 

@@ -32,6 +32,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from diffperf.audit_guides import STAGE_GUIDES
+from diffperf.cleanup import TRACE_FILES, finish
 from diffperf.causal_graph import current_bottleneck_report
 from diffperf.hw_evidence import checked_review
 from diffperf.ledger import active_iter_dir, iterate_run
@@ -57,6 +58,10 @@ class BaseExecutor(abc.ABC):
 
     def __init__(self, config: Dict[str, Any]) -> None:
         self.config = dict(config)
+
+    def prepare_trial(self, run_dir, action_type, trial_id, history):
+        """Select the execution target and return the external artifact ID."""
+        return trial_id
 
     @abc.abstractmethod
     def preflight(self) -> Dict[str, Any]:
@@ -528,6 +533,9 @@ def advance_phase(
     state["updated_at"] = _now_iso()
     _save_json(state_path, state)
 
+    if (prev_phase == "HW" and state["phase"] == "SW"
+            and os.path.isfile(os.path.join(run_dir, "case_meta.json"))):
+        finish(run_dir, "iterations", os.path.basename(active_iter_dir(run_dir)))
     out_status = check_loop_status(run_dir, now_ts=ts)
     if target_stalled and not out_status["should_stop"]:
         out_status["recommended_action"] = "TARGET_STALLED_SWITCH_NEXT"
@@ -717,6 +725,7 @@ def run_trial_step(
     base_commit = git.head()
     git.save_patch(os.path.join(trial_dir, "candidate.patch"))
     executor = load_executor(exec_spec, exec_cfg)
+    artifact_id = executor.prepare_trial(run_dir, action_type, trial_id, state["trials"])
 
     record = {
         "trial_id": trial_id,
@@ -739,7 +748,7 @@ def run_trial_step(
         record["evidence_id"] = evidence_id
         record["bottleneck_id"] = bottleneck_id
     # 1. Build & functional correctness verification
-    ver = executor.build_and_verify(trial_id, trial_dir)
+    ver = executor.build_and_verify(artifact_id, trial_dir)
     record["verify"] = ver
     if not ver.get("passed"):
         git.rollback(base_commit)
@@ -763,7 +772,7 @@ def run_trial_step(
         return record
 
     # 2. Performance measurement
-    meas = executor.measure(trial_id, ver.get("artifact", ""), trial_dir, state["deadline_ts"])
+    meas = executor.measure(artifact_id, ver.get("artifact", ""), trial_dir, state["deadline_ts"])
     record["measure"] = meas
     if not meas.get("ok") or (not meas.get("log_path") and not meas.get("actual_json")):
         git.rollback(base_commit)
@@ -782,7 +791,9 @@ def run_trial_step(
     target_before = t_before_m["actual_cycles"] if t_before_m else 0
     with tempfile.TemporaryDirectory(prefix="diffperf_stage_") as tmpdir:
         staged_run = os.path.join(tmpdir, os.path.basename(os.path.abspath(run_dir)))
-        shutil.copytree(run_dir, staged_run)
+        # Staging only consumes snapshots and measurement logs.
+        shutil.copytree(run_dir, staged_run,
+                        ignore=shutil.ignore_patterns(*TRACE_FILES))
         staged_res = iterate_run(
             staged_run,
             log_path=meas.get("log_path"),
@@ -876,4 +887,7 @@ def run_trial_step(
     state["updated_at"] = _now_iso()
     _save_json(state_path, state)
     record["loop_status_after"] = check_loop_status(run_dir, now_ts=now_ts)
+    finish(run_dir, "trials", trial_id)
+    if record["loop_status_after"]["should_stop"] and os.path.isfile(os.path.join(run_dir, "case_meta.json")):
+        finish(run_dir, "iterations", os.path.basename(active_iter_dir(run_dir)))
     return record

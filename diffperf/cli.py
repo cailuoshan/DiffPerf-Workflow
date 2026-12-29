@@ -342,6 +342,17 @@ def cmd_diff(args: argparse.Namespace) -> None:
     print(json.dumps(res, indent=2, ensure_ascii=False))
 
 
+def cmd_cleanup(args: argparse.Namespace) -> None:
+    from diffperf.cleanup import cleanup
+
+    if not args.run_id or os.path.basename(args.run_id) != args.run_id or args.run_id in (".", ".."):
+        raise ValueError("Expected a single run ID")
+    result = cleanup(_run_dir(args.runs_root, args.run_id),
+                     "trials" if args.trial else "iterations",
+                     args.trial or args.iteration, apply=args.apply)
+    print(json.dumps(result, indent=2))
+
+
 def cmd_iterate(args: argparse.Namespace) -> None:
     rdir = _run_dir(args.runs_root, args.run_id)
     res = iterate_run(
@@ -577,6 +588,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_diff.add_argument("--base", required=True)
     p_diff.add_argument("--curr", required=True)
     p_diff.set_defaults(func=cmd_diff)
+
+    clean = sub.add_parser("cleanup", help="Preview trace cleanup for one completed iteration or trial.")
+    clean.add_argument("--run-id", required=True)
+    scope = clean.add_mutually_exclusive_group()
+    scope.add_argument("--iteration", help="Iteration ID (defaults to current)")
+    scope.add_argument("--trial", help="Recorded trial ID")
+    clean.add_argument("--apply", action="store_true", help="Remove listed trace intermediates")
+    clean.set_defaults(func=cmd_cleanup)
 
     p_iter = sub.add_parser("iterate", help="Step 4: Advance an existing run in-place to a new iteration (probe/model_cal/sw_opt/uarch_opt).")
     p_iter.add_argument("--run-id", required=True)
