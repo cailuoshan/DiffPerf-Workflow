@@ -238,7 +238,7 @@ def init_loop(
     max_hours: float = 24.0,
     gap_pct: float = 10.0,
     min_gain_pct: float = 0.0,
-    hw_min_gain_pct: float = 1.0,
+    hw_min_gain_pct: float = 0.5,
     max_trials: int = 50,
     phase_max_trials: int = 3,
     phase_max_hours: float = 6.0,
@@ -381,7 +381,8 @@ def check_loop_status(
                     except (ValueError, OSError):
                         recommended_action = "COLLECT_HW_EVIDENCE_OR_SWITCH_TO_SW"
                     else:
-                        recommended_action = "SWITCH_TO_SW_OR_APPROVE_HW_OPTIMIZATION"
+                        recommended_action = ("SWITCH_TO_SW_OR_APPROVE_HW_OPTIMIZATION"
+                                              if c["require_hw_approval"] else "ENTER_HW_OPTIMIZATION")
                 else:
                     recommended_action = "CONTINUE_HW_ANALYZE"
             else:
@@ -465,6 +466,17 @@ def advance_phase(
         "note": note,
     }
 
+    gate = None
+    if prev_phase == "HW" and not back_to_analyze:
+        if approve_hw:
+            gate = _hw_gate(run_dir, state["active_target"], c)
+        elif prev_sub == "analyze" and not c["require_hw_approval"]:
+            try:
+                gate = _hw_gate(run_dir, state["active_target"], c)
+            except ValueError as exc:
+                event["skip_reason"] = str(exc)
+            event["automatic"] = True
+
     target_stalled = False
     if prev_phase == "SW":
         state["phase"] = "HW"
@@ -484,14 +496,13 @@ def advance_phase(
         rp["phase_trials"] = 0
         rp["phase_no_gain_streak"] = 0
         rp["phase_started_ts"] = ts
-    elif prev_phase == "HW" and approve_hw:
-        gate = _hw_gate(run_dir, state["active_target"], c)
+    elif gate is not None:
         event["evidence_id"] = gate["evidence_id"]
         event["bottleneck_id"] = gate["bottleneck_id"]
         rp["approved_evidence_id"] = gate["evidence_id"]
         rp["approved_bottleneck_id"] = gate["bottleneck_id"]
         state["hw_subphase"] = "optimization"
-        rp["hw_rtl_approved"] = True
+        rp["hw_rtl_approved"] = approve_hw
         rp["hw_analyze_note"] = note
         rp["phase_trials"] = 0
         rp["phase_no_gain_streak"] = 0

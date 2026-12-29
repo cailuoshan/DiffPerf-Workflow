@@ -618,7 +618,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_li.add_argument("--max-hours", type=float, default=24.0, help="Global wall-clock budget in hours (default: 24).")
     p_li.add_argument("--gap-pct", type=float, default=10.0, help="Convergence threshold vs Oracle %% (default: 10).")
     p_li.add_argument("--min-gain-pct", type=float, default=0.0, help="Min E2E reduction %% to accept SW opt (default: 0).")
-    p_li.add_argument("--hw-min-gain-pct", type=float, default=1.0, help="Min E2E ceiling & predicted/measured gain %% for HW opt (default: 1.0).")
+    p_li.add_argument("--hw-min-gain-pct", type=float, default=0.5, help="Min E2E ceiling & predicted/measured gain %% for HW opt (default: 0.5).")
     p_li.add_argument("--max-trials", type=int, default=50)
     p_li.add_argument("--phase-max-trials", type=int, default=3, help="Max trials per SW/HW phase before switching.")
     p_li.add_argument("--phase-max-hours", type=float, default=6.0, help="Max wall-clock hours per SW/HW phase.")

@@ -153,7 +153,7 @@ flowchart TD
 ```
 
 - **O1 · 方案推导**：绑定瓶颈报告版本，对比同机制下的多种改法，显式评估合法性、事务覆盖率、共享路径与时序风险；若联动改了软件映射，须重建匹配的 $G_E$。
-- **O2 · 闭环预测与审批门控**：按 [第 5 节契约](#5-现有-cli-证据与审批命令附录) 校验四层联合事件（`demand ≥ blocked ≥ actionable ≥ exposed`）；通过闭环回放校验**跨迭代可累加性**（核对到达间隔与外围循环是否吸收局部收益）；暴露上限与预测净收益均达到 `--hw-min-gain-pct`（默认 `1%`）且人工审批后，才允许改 RTL。
+- **O2 · 闭环预测与审批门控**：按 [第 5 节契约](#5-现有-cli-证据与审批命令附录) 校验四层联合事件（`demand ≥ blocked ≥ actionable ≥ exposed`）；通过闭环回放校验**跨迭代可累加性**（核对到达间隔与外围循环是否吸收局部收益）；暴露上限与预测净收益均达到 `--hw-min-gain-pct`（默认 `0.5%`）且通过审批后，才允许改 RTL。
 - **O3 · 实现与本地预验证**：强制从**无探针 RTL 基线**实现；逐项审查共享模块（如公共 `ExeUnit` 对 `Mcfg` 的影响）、`flush` 优先级与写回元数据；上 Z1 前必须通过 Verilator 目标单元边界测试 + 覆盖标量/向量/矩阵（含 `Mcfg`/CUTE）的公共路径全单元冒烟测试（NEMU 仅验软件）。
 - **O4 · 配对验收**：正式实测使用**无探针 RTL + 无诊断标记的同负载二进制**，必须同时满足：**① 功能完整通过 + ② 目标算子周期严格下降 + ③ E2E 净收益达标**（缺一即回滚）；无论成败均归档 `predicted_saving`、`measured_saving` 与 `prediction_error`。
 - **O5 · 失败归因**：若中间指标未按预期变化或新开销抵消收益，回 O1 改方案；若中间指标已充分改变且排除副作用但下游仍无响应，回 A5 重查对应因果边。
@@ -193,7 +193,7 @@ flowchart TD
 | :--- | :--- |
 | **分析 A1–A5** | `audit-context` 提供 `gap_review` 与快照身份；`request-probe` / `attach-probe` 跟踪采集；双图与瓶颈报告另行归档 |
 | **候选评估 O1–O2** | 在 `diffperf loop` 的 `analyze` 子状态通过 `hw-evidence` 与 `record --stage HW` 校验配对证据与 ROI |
-| **实现验收 O3–O5** | 人工 `--approve-hw` 后进入 `implement` 子状态，执行 `loop step --action-type hw_opt` 并触发三重验收 |
+| **实现验收 O3–O5** | 证据通过并完成自动决策或人工 `--approve-hw` 后进入 `implement` 子状态，执行 `loop step --action-type hw_opt` 并触发三重验收 |
 
 ### 5.1 采集、导入与审批命令
 
@@ -216,6 +216,7 @@ python3 -m diffperf hw-evidence --run-id "$RUN" --target "$TARGET" --rtl "@$RTL_
 # 5) 记录审核结论、刷新报告并人工解锁 HW/implement
 python3 -m diffperf record --run-id "$RUN" --target "$TARGET" --stage HW --result review.json
 python3 -m diffperf report --run-id "$RUN"
+# loop init 选择 --no-hw-approval 时省略 --approve-hw。证据和收益均通过则自动进入实现，否则记录原因并结束该轮。
 python3 -m diffperf loop next-phase --run-id "$RUN" --approve-hw
 ```
 
@@ -234,6 +235,6 @@ python3 -m diffperf loop next-phase --run-id "$RUN" --approve-hw
 | `NO_EXPOSED_OPPORTUNITY` | `opportunity_ceiling == 0`；否决该候选，跳过正式验收 |
 | `OBSERVED` | 有暴露机会但尚无 `what_if`；仅可诊断归档，**不能**审批 |
 | `NO_GAIN` | `what_if` 预测净收益 `<= 0`；保留负结果 |
-| `REVIEWABLE` | `0 < predicted_saving <= opportunity_ceiling`；须同时满足 `e2e_ceiling_pct` 与 `predicted_pct >= hw_min_gain_pct` 及人工审批 |
+| `REVIEWABLE` | `0 < predicted_saving <= opportunity_ceiling`；须同时满足 `e2e_ceiling_pct` 与 `predicted_pct >= hw_min_gain_pct` 及所配置的审批策略 |
 
 > **离线自检**：运行 `python3 -B -m unittest discover -s tests -v`（合成数据样例见 [`tests/test_hw_evidence.py`](tests/test_hw_evidence.py)）。

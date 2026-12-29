@@ -30,7 +30,7 @@ HW_ANALYZE_STEPS = (
 
 HW_OPT_STEPS = (
     "O1 (Derive Candidates): from an OPPORTUNITY_CONFIRMED bottleneck report, compare fixed-resource RTL alternatives specifying expected intermediate metrics and side effects.",
-    "O2 (Closed-Loop Forecast & Approval Gate): verify 4-level joint events (demand >= blocked >= actionable >= exposed) via `hw-evidence` and closed-loop `hw-replay` / `what_if`; require both `e2e_ceiling_pct` and `predicted_pct >= hw_min_gain_pct` plus human `--approve-hw`.",
+    "O2 (Closed-Loop Forecast & Approval Gate): verify 4-level joint events (demand >= blocked >= actionable >= exposed) via `hw-evidence` and closed-loop `hw-replay` / `what_if`; require both `e2e_ceiling_pct` and `predicted_pct >= hw_min_gain_pct` plus human `--approve-hw` unless initialized with `--no-hw-approval` (same evidence checks, default threshold 0.5%).",
     "O3 (Probe-Free Implementation & Local Pre-Verification): return to probe-free RTL baseline, audit shared-module side effects (e.g., ExeUnit/Mcfg, flush priority), and pass Verilator unit boundary + full-unit smoke tests before Z1.",
     "O4 (Probe-Free Paired Triple Acceptance): verify on an uninstrumented binary that functional checks pass, target cycles strictly decrease, and E2E gain meets `hw_min_gain_pct`; archive predicted_saving, measured_saving, and prediction_error.",
     "O5 (Failure Attribution Loop): if intermediate metrics did not improve or added overhead, return to O1; if intermediate metrics improved without side effects yet downstream did not respond, return to A5 (`--back-to-analyze`).",
@@ -86,7 +86,7 @@ STAGE_GUIDES: Dict[str, Dict[str, Any]] = {
             "Two-stage hardware workflow (at most 1 heavyweight probe run + 1 clean acceptance run per round): "
             "`HW/analyze` (A1-A5) compares Expected Graph G_E vs Actual Graph G_A to confirm an avoidable exposed bottleneck "
             "(OPPORTUNITY_CONFIRMED); `HW/optimization` (O1-O5) derives candidates, gates on 4-level joint evidence + closed-loop "
-            "replay + human approval, and verifies on a probe-free RTL baseline."
+            "replay + configured approval policy, and verifies on a probe-free RTL baseline."
         ),
         "primary_provider": "XSAI",
         "allowed_actions": ["probe_hw", "model_hw_align", "hw_graph_diff", "hw_diagnose", "hw_evidence", "hw_opt"],
