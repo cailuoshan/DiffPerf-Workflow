@@ -139,7 +139,8 @@ def main():
     args = parser.parse_args()
     with sqlite3.connect(args.database.resolve().as_uri() + "?mode=ro", uri=True) as db:
         if args.events:
-            with args.events.open("x") as out:
+            from diffperf.storage import temporary_output
+            with temporary_output(args.events).open("x") as out:
                 summary = analyze(db, lambda row: print(json.dumps(row), file=out))
         else:
             summary = analyze(db)

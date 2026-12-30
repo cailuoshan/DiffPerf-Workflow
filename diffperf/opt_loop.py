@@ -31,8 +31,10 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
+from diffperf import architecture
 from diffperf.audit_guides import STAGE_GUIDES
-from diffperf.cleanup import TRACE_FILES, finish
+from diffperf.cleanup import archive_trial, cleanup, close_run, finish, validate_outputs
+from diffperf.storage import check_layout, component, local, managed_source, scratch
 from diffperf.causal_graph import current_bottleneck_report
 from diffperf.hw_evidence import checked_review
 from diffperf.ledger import active_iter_dir, iterate_run
@@ -139,9 +141,8 @@ class GitGuard:
 
     def save_patch(self, out_path: str) -> None:
         os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-        diff = self._run("diff", "HEAD")
-        with open(out_path, "w", encoding="utf-8") as f:
-            f.write(diff + ("\n" if diff and not diff.endswith("\n") else ""))
+        with open(out_path, "xb") as out:
+            subprocess.run(["git", "diff", "--binary", "HEAD"], cwd=self.repo_dir, stdout=out, check=True)
 
     def commit(self, message: str) -> str:
         self._run("add", "-u")
@@ -300,6 +301,7 @@ def init_loop(
         "baseline_oracle_cycles": snap["e2e_oracle_serial_cycles"],
         "trials": [],
     }
+    architecture.freeze(run_dir, state)
     _save_json(_loop_state_path(run_dir), state)
     return state
 
@@ -434,6 +436,7 @@ def check_loop_status(
 
 def _hw_gate(run_dir: str, target: str, constraints: Dict[str, Any]) -> Dict[str, Any]:
     ledger = _load_json(os.path.join(run_dir, "ledger.json"))
+    architecture.check(run_dir, _load_json(_loop_state_path(run_dir)), hardware=True)
     review = ledger["targets"].get(target, {}).get("stages", {}).get("HW") or {}
     if not review.get("dynamic_evidence"):
         raise ValueError("Record a verified HW review before approval")
@@ -537,6 +540,8 @@ def advance_phase(
             and os.path.isfile(os.path.join(run_dir, "case_meta.json"))):
         finish(run_dir, "iterations", os.path.basename(active_iter_dir(run_dir)))
     out_status = check_loop_status(run_dir, now_ts=ts)
+    if out_status["should_stop"] and os.path.isfile(os.path.join(run_dir, "case_meta.json")):
+        close_run(run_dir)
     if target_stalled and not out_status["should_stop"]:
         out_status["recommended_action"] = "TARGET_STALLED_SWITCH_NEXT"
     return {
@@ -595,6 +600,9 @@ def preflight_loop(run_dir: str) -> Dict[str, Any]:
     """Run read-only preflight across run state, source git repo, and pluggable executor."""
     state = _load_json(_loop_state_path(run_dir))
     status = check_loop_status(run_dir)
+    architecture.check(run_dir, state, hardware=bool(state.get("hw_executor_spec")))
+    check_layout(run_dir)
+    managed_source(run_dir, state["source_repo"])
     git = GitGuard(state["source_repo"])
     executor = load_executor(state["executor_spec"], state.get("executor_config"))
     exec_res = executor.preflight()
@@ -639,6 +647,7 @@ def run_trial_step(
     state = _load_json(state_path)
     status = check_loop_status(run_dir, now_ts=now_ts)
     if status["should_stop"]:
+        close_run(run_dir)
         return {"status": "SKIPPED_STOPPED", "reason": status["reason"], "loop_status": status}
 
     eff_target = target or state["active_target"]
@@ -657,17 +666,22 @@ def run_trial_step(
             raise PermissionError("hw_opt must run in HW/optimization on the active HW target")
         ev = _hw_gate(run_dir, eff_target, c)
         evidence_id, bottleneck_id, predicted = ev["evidence_id"], ev["bottleneck_id"], ev["predicted_saving"]
-        if c["require_hw_approval"] and (
+        if (
             rp.get("approved_evidence_id") != evidence_id
             or rp.get("approved_bottleneck_id") != bottleneck_id
         ):
             raise PermissionError("Evidence or bottleneck report changed; renew HW approval")
 
+    lock_id = architecture.check(run_dir, state, hardware=action_type == "hw_opt")
     trial_idx = len(state["trials"]) + 1
     safe_tag = (tag or f"{eff_target}_{action_type}_t{trial_idx}").replace(" ", "_")
     trial_id = f"trial_{trial_idx:03d}_{safe_tag}"
-    trial_dir = os.path.join(run_dir, "trials", trial_id)
-    os.makedirs(trial_dir, exist_ok=True)
+    component(trial_id)
+    layout = check_layout(run_dir)
+    if any(p.startswith("trial_") for p in layout["pending"]):
+        raise ValueError("Resolve unfinished trial workspace before starting another trial")
+    cleanup(run_dir)
+    trial_dir = str(scratch(run_dir, trial_id))
 
     # Branch A: Model-SW or Model-HW Alignment (calibrates LLMCompass Oracle without HW rerun)
     if action_type in ("model_sw_align", "model_hw_align"):
@@ -703,6 +717,8 @@ def run_trial_step(
         state["updated_at"] = _now_iso()
         _save_json(state_path, state)
         record["loop_status_after"] = check_loop_status(run_dir, now_ts=now_ts)
+        if record["loop_status_after"]["should_stop"]:
+            close_run(run_dir)
         return record
 
     # Branch B: SW or HW Optimization (requires source_repo changes + build/verify + measure)
@@ -715,7 +731,10 @@ def run_trial_step(
         exec_spec = state["executor_spec"]
         exec_cfg = state.get("executor_config")
 
+    managed_source(run_dir, repo_path)
     git = GitGuard(repo_path)
+    if git._run("ls-files", "--others", "--exclude-standard"):
+        raise ValueError("Stage new candidate files before submitting a trial")
     if not git.has_changes():
         raise ValueError(
             f"No uncommitted candidate changes found in '{repo_path}'. "
@@ -723,8 +742,10 @@ def run_trial_step(
         )
 
     base_commit = git.head()
+    os.makedirs(trial_dir, exist_ok=False)
     git.save_patch(os.path.join(trial_dir, "candidate.patch"))
     executor = load_executor(exec_spec, exec_cfg)
+    executor.architecture_run_dir = run_dir
     artifact_id = executor.prepare_trial(run_dir, action_type, trial_id, state["trials"])
 
     record = {
@@ -747,8 +768,29 @@ def run_trial_step(
     if action_type == "hw_opt":
         record["evidence_id"] = evidence_id
         record["bottleneck_id"] = bottleneck_id
+    def finalize():
+        # XSAI generates RTL and Mill state inside its dedicated worktree.
+        # Detach only ignored build directories once resource verification ends.
+        if action_type == "hw_opt" and architecture.inputs(state)["xsai"]:
+            for name in ("build", "out"):
+                path = local(repo_path, name)
+                if path.is_dir() and not git._run("ls-files", "--", name):
+                    git._run("check-ignore", "-q", "--", name + "/")
+                    path.rename(local(trial_dir, "generated-" + name))
+        archive_trial(run_dir, record)
+        state["trials"].append(record)
+        state["updated_at"] = _now_iso()
+        _save_json(state_path, state)
+        finish(run_dir, "trials", trial_id)
+        record["loop_status_after"] = check_loop_status(run_dir, now_ts=now_ts)
+        if record["loop_status_after"]["should_stop"]:
+            close_run(run_dir)
+        return record
+
     # 1. Build & functional correctness verification
     ver = executor.build_and_verify(artifact_id, trial_dir)
+    record["architecture_sha256"] = lock_id
+    validate_outputs(trial_dir, ver)
     record["verify"] = ver
     if not ver.get("passed"):
         git.rollback(base_commit)
@@ -760,40 +802,46 @@ def run_trial_step(
             rp["sw_trials"] += 1
         else:
             rp["hw_trials"] += 1
-        state["trials"].append(record)
-        state["updated_at"] = _now_iso()
-        _save_json(state_path, state)
-        record["loop_status_after"] = check_loop_status(run_dir, now_ts=now_ts)
-        return record
+        return finalize()
+
+    architecture.check(run_dir, state, hardware=action_type == "hw_opt")
+    if action_type == "hw_opt" and architecture.inputs(state)["xsai"]:
+        architecture.check_rtl(run_dir, state, os.path.join(repo_path, "build", "rtl"))
 
     if skip_measure:
         record["status"] = "VERIFIED_ONLY"
         record["detail"] = "Correctness passed; performance measurement skipped (--skip-measure)."
-        return record
+        return finalize()
 
     # 2. Performance measurement
     meas = executor.measure(artifact_id, ver.get("artifact", ""), trial_dir, state["deadline_ts"])
+    validate_outputs(trial_dir, meas)
     record["measure"] = meas
     if not meas.get("ok") or (not meas.get("log_path") and not meas.get("actual_json")):
         git.rollback(base_commit)
         record["status"] = "REJECTED_INFRA_ERROR"
         record["detail"] = meas.get("detail", "Measurement failed; rolled back.")
-        state["trials"].append(record)
-        state["updated_at"] = _now_iso()
-        _save_json(state_path, state)
-        record["loop_status_after"] = check_loop_status(run_dir, now_ts=now_ts)
-        return record
+        return finalize()
 
+    architecture.check(run_dir, state, hardware=action_type == "hw_opt")
     # 3. Isolated staging evaluation via diffperf iterate
     iter_kind = "uarch_opt" if action_type == "hw_opt" else "sw_opt"
     base_rank = _load_json(os.path.join(active_iter_dir(run_dir), "ranking.json"))
     t_before_m = _find_target_metrics(base_rank, eff_target)
     target_before = t_before_m["actual_cycles"] if t_before_m else 0
-    with tempfile.TemporaryDirectory(prefix="diffperf_stage_") as tmpdir:
+    with tempfile.TemporaryDirectory(dir=trial_dir, prefix="stage-") as tmpdir:
         staged_run = os.path.join(tmpdir, os.path.basename(os.path.abspath(run_dir)))
         # Staging only consumes snapshots and measurement logs.
-        shutil.copytree(run_dir, staged_run,
-                        ignore=shutil.ignore_patterns(*TRACE_FILES))
+        os.makedirs(staged_run)
+        for key in ("case_meta.json", "ledger.json", "loop_state.json", "architecture.lock.json"):
+            path = local(run_dir, key)
+            if path.is_file():
+                shutil.copy2(path, staged_run)
+        active = active_iter_dir(run_dir)
+        staged_iter = active_iter_dir(staged_run)
+        os.makedirs(staged_iter)
+        for key in ("ranking.json", "snapshot.json", "actual_snapshot.json", "oracle_snapshot.json"):
+            shutil.copy2(local(active, key), staged_iter)
         staged_res = iterate_run(
             staged_run,
             log_path=meas.get("log_path"),
@@ -833,8 +881,11 @@ def run_trial_step(
         min_gain = float(c["min_gain_pct"])
 
     e2e_ok = new_e2e < old_e2e and gain_pct >= min_gain
-    target_ok = (action_type != "hw_opt") or (target_before <= 0) or (target_after < target_before)
+    target_ok = (action_type != "hw_opt") or (0 < target_after < target_before)
     if e2e_ok and target_ok:
+        architecture.check(run_dir, state, hardware=action_type == "hw_opt")
+        if action_type == "hw_opt" and architecture.inputs(state)["xsai"]:
+            architecture.check_rtl(run_dir, state, os.path.join(repo_path, "build", "rtl"))
         commit_msg = f"[DiffPerf][{eff_target}][{action_type}] {summary} (E2E {gain_pct:+.2f}%)"
         new_sha = git.commit(commit_msg)
         iter_res = iterate_run(
@@ -883,11 +934,4 @@ def run_trial_step(
             )
         rp["phase_no_gain_streak"] += 1
 
-    state["trials"].append(record)
-    state["updated_at"] = _now_iso()
-    _save_json(state_path, state)
-    record["loop_status_after"] = check_loop_status(run_dir, now_ts=now_ts)
-    finish(run_dir, "trials", trial_id)
-    if record["loop_status_after"]["should_stop"] and os.path.isfile(os.path.join(run_dir, "case_meta.json")):
-        finish(run_dir, "iterations", os.path.basename(active_iter_dir(run_dir)))
-    return record
+    return finalize()

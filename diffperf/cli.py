@@ -7,7 +7,7 @@ import sys
 from typing import Any, Dict
 
 from diffperf.adapters import adapt_compare_csv, adapt_xsai_log
-from diffperf import causal_graph, hw_evidence
+from diffperf import causal_graph, hw_evidence, storage, sources
 from diffperf.audit_guides import CAUSAL_GRAPH_PLAN, build_audit_context
 from diffperf.ingest import align_snapshots
 from diffperf.ledger import (
@@ -48,7 +48,7 @@ DEFAULT_RUNS_ROOT = os.path.abspath(
 
 
 def _run_dir(runs_root: str, run_id: str) -> str:
-    return os.path.join(runs_root, run_id)
+    return str(storage.local(runs_root, storage.component(run_id)))
 
 
 def _save_json(path: str, payload: Dict[str, Any]) -> None:
@@ -84,7 +84,7 @@ def cmd_adapt_xsai_log(args: argparse.Namespace) -> None:
     rdir = _run_dir(args.runs_root, args.run_id)
     idir = active_iter_dir(rdir)
     actual = adapt_xsai_log(args.log, run_id=args.run_id, source_label=args.source_label)
-    actual_path = args.out or os.path.join(idir, "actual_snapshot.json")
+    actual_path = storage.temporary_output(args.out, rdir) if args.out else storage.local(idir, "actual_snapshot.json")
     _save_json(actual_path, actual.to_dict())
     print(
         f"[OK] Adapted XSAI log -> {actual_path} "
@@ -286,7 +286,7 @@ def cmd_audit_context(args: argparse.Namespace) -> None:
         ctx["dynamic_plan"] = {**hw_evidence.PLAN, "identity": ident}
         ctx["dynamic_evidence"] = hw_evidence.current(idir, args.target)
     if args.out:
-        _save_json(args.out, ctx)
+        _save_json(storage.temporary_output(args.out, rdir), ctx)
         print(f"[OK] Wrote audit context -> {args.out}")
     else:
         print(json.dumps(ctx, indent=2, ensure_ascii=False))
@@ -342,14 +342,34 @@ def cmd_diff(args: argparse.Namespace) -> None:
     print(json.dumps(res, indent=2, ensure_ascii=False))
 
 
-def cmd_cleanup(args: argparse.Namespace) -> None:
-    from diffperf.cleanup import cleanup
+def cmd_workspace(args):
+    root = _run_dir(args.runs_root, args.run_id)
+    if args.restore:
+        print(sources.restore(root))
+    elif args.checkout:
+        print(sources.checkout(root, *args.checkout))
+    else:
+        print(storage.workspace(root))
 
-    if not args.run_id or os.path.basename(args.run_id) != args.run_id or args.run_id in (".", ".."):
-        raise ValueError("Expected a single run ID")
-    result = cleanup(_run_dir(args.runs_root, args.run_id),
-                     "trials" if args.trial else "iterations",
-                     args.trial or args.iteration, apply=args.apply)
+
+def cmd_cleanup(args: argparse.Namespace) -> None:
+    from diffperf.cleanup import archive_iteration, cleanup, close_run
+
+    root = _run_dir(args.runs_root, args.run_id)
+    if args.evidence or args.decision or args.retain_through is not None or args.reason:
+        if not (args.evidence and args.decision and args.apply) or any(
+                (args.check, args.final, args.iteration, args.trial)):
+            raise ValueError("Archive the current iteration with --apply --decision and --evidence")
+        archive_iteration(root, args.evidence, args.decision, args.retain_through, args.reason)
+    if args.check:
+        if args.apply:
+            raise ValueError("--check is read-only")
+        result = storage.check_layout(root, final=True)
+    elif args.final:
+        result = close_run(root) if args.apply else storage.check_layout(root)
+    else:
+        result = cleanup(root, "trials" if args.trial else "iterations",
+                         args.trial or args.iteration, apply=args.apply)
     print(json.dumps(result, indent=2))
 
 
@@ -403,6 +423,9 @@ def cmd_merge_iter(args: argparse.Namespace) -> None:
 
 def cmd_loop_init(args: argparse.Namespace) -> None:
     rdir = _run_dir(args.runs_root, args.run_id)
+    for repo in (args.source_repo, args.hw_source_repo):
+        if repo:
+            storage.managed_source(rdir, repo)
     state = init_loop(
         rdir,
         executor_spec=args.executor,
@@ -589,12 +612,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_diff.add_argument("--curr", required=True)
     p_diff.set_defaults(func=cmd_diff)
 
-    clean = sub.add_parser("cleanup", help="Preview trace cleanup for one completed iteration or trial.")
+    work = sub.add_parser("workspace", help="Prepare the current scratch directory or temporary Git sources.")
+    work.add_argument("--run-id", required=True)
+    source = work.add_mutually_exclusive_group()
+    source.add_argument("--restore", action="store_true")
+    source.add_argument("--checkout", nargs=3, metavar=("NAME", "REPOSITORY", "REVISION"))
+    work.set_defaults(func=cmd_workspace)
+
+    clean = sub.add_parser("cleanup", help="Verify the archive and retire temporary products.")
     clean.add_argument("--run-id", required=True)
     scope = clean.add_mutually_exclusive_group()
     scope.add_argument("--iteration", help="Iteration ID (defaults to current)")
     scope.add_argument("--trial", help="Recorded trial ID")
-    clean.add_argument("--apply", action="store_true", help="Remove listed trace intermediates")
+    scope.add_argument("--check", action="store_true", help="Fail on residual or misplaced artifacts")
+    scope.add_argument("--final", action="store_true", help="Check the entire run and release clean sources")
+    clean.add_argument("--evidence", nargs="+", help="Files relative to the current temporary directory")
+    clean.add_argument("--retain-through", type=int, help="Last iteration using this sealed read-only workspace")
+    clean.add_argument("--reason", help="Why a later iteration needs this workspace")
+    clean.add_argument("--decision", help="Decision supported by archived evidence")
+    clean.add_argument("--apply", action="store_true", help="Remove only archived temporary workspaces")
     clean.set_defaults(func=cmd_cleanup)
 
     p_iter = sub.add_parser("iterate", help="Step 4: Advance an existing run in-place to a new iteration (probe/model_cal/sw_opt/uarch_opt).")
@@ -688,6 +724,10 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv=None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if getattr(args, "run_id", None):
+        root = _run_dir(args.runs_root, args.run_id)
+        if os.path.exists(root) and args.func not in (cmd_cleanup, cmd_loop_status):
+            storage.check_layout(root)
     args.func(args)
     return 0
 

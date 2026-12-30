@@ -6,6 +6,7 @@ import shutil
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
+from diffperf.storage import component, local, iteration, check_layout, transient
 from diffperf.schema import ProbeRequest
 from diffperf.causal_graph import (
     current_bottleneck_report,
@@ -49,8 +50,8 @@ def active_iter_dir(run_dir: str) -> str:
     """Return the active iteration directory (runs/<id>/iterations/<current_iter>)."""
     meta = _load_case_meta(run_dir)
     if meta and meta.get("current_iter"):
-        return os.path.join(run_dir, "iterations", meta["current_iter"])
-    default_iter = os.path.join(run_dir, "iterations", "iter_001_baseline")
+        return str(iteration(run_dir))
+    default_iter = str(local(run_dir, "iterations", "iter_001_baseline"))
     if os.path.isdir(default_iter):
         return default_iter
     # Direct iter dir (e.g. when generating iter_report.md inside iterations/iter_NNN/)
@@ -81,7 +82,7 @@ def ensure_initial_iteration(
         meta["updated_at"] = _now_iso()
         _save_json(os.path.join(run_dir, "case_meta.json"), meta)
         return meta
-    iter_id = f"iter_001_{tag}"
+    iter_id = f"iter_001_{component(tag)}"
     os.makedirs(os.path.join(run_dir, "iterations", iter_id), exist_ok=True)
     meta = {
         "case_id": run_id,
@@ -206,17 +207,22 @@ def record_stage_result(
 
 
 def create_probe_request(run_dir: str, probe: ProbeRequest) -> str:
-    """Persist a standardized ProbeRequest under runs/<run_id>/probes/ and mark target blocked."""
+    """Persist a standardized ProbeRequest under the owning iteration and mark target blocked."""
     ranking = _load_json(os.path.join(active_iter_dir(run_dir), "ranking.json"))
     ledger = load_or_init_ledger(run_dir, ranking)
     entry = ensure_target_entry(ledger, ranking, probe.target)
 
-    probes_dir = os.path.join(run_dir, "probes")
+    component(probe.probe_id)
+    if any(p["probe_id"] == probe.probe_id for p in ledger.get("probes", [])):
+        raise ValueError("Duplicate probe ID")
+    owner = iteration(run_dir)
+    probes_dir = local(owner, "probes")
     os.makedirs(probes_dir, exist_ok=True)
     req_path = os.path.join(probes_dir, f"req_{probe.probe_id}.json")
-    _save_json(req_path, probe.to_dict())
+    request = dict(probe.to_dict(), owner=owner.name)
+    _save_json(req_path, request)
 
-    ledger.setdefault("probes", []).append(probe.to_dict())
+    ledger.setdefault("probes", []).append(request)
     entry["status"] = f"{probe.stage.upper()}_BLOCKED_ON_DATA"
     entry["history"].append(
         {
@@ -248,9 +254,11 @@ def attach_probe_result(
     if matched is None:
         raise ValueError(f"Probe '{probe_id}' not found in ledger.")
 
-    probes_dir = os.path.join(run_dir, "probes")
+    component(probe_id)
+    owner = iteration(run_dir, matched.get("owner"))
+    probes_dir = local(owner, "probes")
     os.makedirs(probes_dir, exist_ok=True)
-    dst_path = os.path.join(probes_dir, f"res_{probe_id}.json")
+    dst_path = str(local(probes_dir, f"res_{probe_id}.json"))
     if os.path.abspath(result_file) != os.path.abspath(dst_path):
         shutil.copyfile(result_file, dst_path)
 
@@ -717,7 +725,7 @@ def _copy_if_exists(src: str, dst: str) -> None:
 
 def _archive_root_to_iter(run_dir: str, iter_id: str) -> str:
     """Copy current root snapshot/ranking/ledger/stage files into iterations/<iter_id>/."""
-    iter_dir = os.path.join(run_dir, "iterations", iter_id)
+    iter_dir = str(local(run_dir, "iterations", iter_id))
     os.makedirs(iter_dir, exist_ok=True)
     for fname in os.listdir(run_dir):
         fpath = os.path.join(run_dir, fname)
@@ -803,13 +811,32 @@ def iterate_run(
     from diffperf.ranker import rank_snapshot
     from diffperf.schema import ActualSnapshot, OracleSnapshot
 
+    # Guard both CLI and programmatic callers before writing any ledger files.
+    from diffperf import architecture
+    state_path = os.path.join(run_dir, "loop_state.json")
+    if (kind == "uarch_opt" or os.path.isfile(state_path)
+            or os.path.exists(os.path.join(run_dir, "architecture.lock.json"))):
+        if not os.path.isfile(state_path):
+            raise architecture.ArchitectureError("Missing loop state. Verify and freeze the baseline first.")
+        with open(state_path) as state_in:
+            state = json.load(state_in)
+        architecture.check(run_dir, state, hardware=kind == "uarch_opt")
+        if kind == "uarch_opt" and architecture.inputs(state)["xsai"]:
+            root = state.get("hw_source_repo") or state["source_repo"]
+            architecture.check_rtl(run_dir, state, os.path.join(root, "build", "rtl"))
+
     if not oracle_path and not actual_path and not log_path:
         raise ValueError("Provide at least one of oracle_path, actual_path, or log_path.")
 
     meta = _load_case_meta(run_dir)
     if meta is None:
         raise ValueError(f"Missing case_meta.json in {run_dir}; run Step 1/2 first.")
-    prev_iter_id = meta["current_iter"]
+    from diffperf.cleanup import close_iterations
+    prev_iter_id = component(meta["current_iter"])
+    component((tag or kind).replace(" ", "_"))
+    check_layout(run_dir)
+    closing = len(meta["iterations"])
+    close_iterations(run_dir, closing, apply=False)
     prev_iter_dir = os.path.join(run_dir, "iterations", prev_iter_id)
     # Refresh prev iter's archived iter_report.md before advancing
     if os.path.exists(os.path.join(prev_iter_dir, "snapshot.json")):
@@ -827,7 +854,7 @@ def iterate_run(
     next_idx = len(meta["iterations"]) + 1
     safe_tag = (tag or kind).replace(" ", "_")
     iter_id = f"iter_{next_idx:03d}_{safe_tag}"
-    iter_dir = os.path.join(run_dir, "iterations", iter_id)
+    iter_dir = str(local(run_dir, "iterations", iter_id))
     os.makedirs(iter_dir, exist_ok=True)
 
     run_id = meta["case_id"]
@@ -847,6 +874,8 @@ def iterate_run(
 
     # 2. Resolve ActualSnapshot (stored ONLY in iter_dir)
     if log_path:
+        if transient(local(iter_dir, os.path.basename(log_path))):
+            raise ValueError("Use a measurement log, not a scratch file")
         raw_dir = os.path.join(iter_dir, "raw")
         os.makedirs(raw_dir, exist_ok=True)
         _copy_if_exists(log_path, os.path.join(raw_dir, os.path.basename(log_path)))
@@ -954,7 +983,8 @@ def iterate_run(
                 "ame_profile": actual_snap.metadata.get("ame_profile", {}),
                 "ame_flash_attn_profile": actual_snap.metadata.get("ame_flash_attn_profile", {}),
             }
-            tmp_res = os.path.join(run_dir, "probes", f"res_{pid}.json")
+            probe = next(p for p in ledger["probes"] if p["probe_id"] == pid)
+            tmp_res = str(local(iteration(run_dir, probe.get("owner")), "probes", f"res_{component(pid)}.json"))
             _save_json(tmp_res, probe_payload)
             attach_probe_result(run_dir, pid, tmp_res)
 
@@ -974,8 +1004,7 @@ def iterate_run(
     generate_report_md(run_dir, top_k=6)
 
     # The previous iteration is archived. The new one may still need its probes.
-    from diffperf.cleanup import finish
-    finish(run_dir, "iterations", prev_iter_id)
+    close_iterations(run_dir, closing, apply=True)
     return {
         "case_id": run_id,
         "iter_id": iter_id,
@@ -997,6 +1026,10 @@ def merge_runs_as_iterations(
     curr_kind: str = "sw_opt",
 ) -> Dict[str, Any]:
     """Merge two existing run directories into one clean iterative directory (zero root duplication)."""
+    check_layout(base_run_dir)
+    check_layout(curr_run_dir)
+    component(base_tag)
+    component(curr_tag)
     os.makedirs(target_run_dir, exist_ok=True)
     base_src = active_iter_dir(base_run_dir)
     curr_src = active_iter_dir(curr_run_dir)
@@ -1038,17 +1071,23 @@ def merge_runs_as_iterations(
             dirs_exist_ok=True,
         )
 
-    # 3. Root gets ONLY shared cross-iteration state: ledger.json, probes/, case_meta.json, report.md
+    # 3. Root gets ONLY shared cross-iteration state: ledger.json, case_meta.json, report.md
     curr_ledger = os.path.join(curr_run_dir, "ledger.json")
     if os.path.exists(curr_ledger):
         ld = _load_json(curr_ledger)
         ld["run_id"] = case_id
+        for probe in ld.get("probes", []):
+            pid = component(probe["probe_id"])
+            probe["owner"] = iter2_id
+            if probe.get("result_path"):
+                src = local(curr_run_dir, probe["result_path"])
+                dst = local(iter2_dir, "probes", f"res_{pid}.json")
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src, dst)
+                probe["result_path"] = str(dst)
+            _save_json(str(local(iter2_dir, "probes", f"req_{pid}.json")), probe)
         _save_json(os.path.join(target_run_dir, "ledger.json"), ld)
         _save_json(os.path.join(iter2_dir, "ledger.json"), ld)
-    curr_probes = os.path.join(curr_run_dir, "probes")
-    if os.path.isdir(curr_probes):
-        shutil.copytree(curr_probes, os.path.join(target_run_dir, "probes"), dirs_exist_ok=True)
-
     # Normalize run_id in iter2 snapshot/ranking
     for jf in ("snapshot.json", "ranking.json"):
         p = os.path.join(iter2_dir, jf)

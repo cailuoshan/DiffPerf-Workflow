@@ -6,6 +6,7 @@ Expects Step 1 (`ingest`) and Step 2 (`rank`) to have already produced snapshot.
 
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -29,6 +30,7 @@ def run_cli(*cli_args):
 
 
 phase("Resolve Active Target & Co-Design Phase")
+scratch = run_cli("workspace", "--run-id", run_id).strip()
 meta_path = os.path.join(run_dir, "case_meta.json")
 if os.path.exists(meta_path):
     with open(meta_path, "r", encoding="utf-8") as f:
@@ -49,6 +51,8 @@ active_phase = (
     if requested_phase == "AUTO"
     else requested_phase
 )
+if active_phase not in {"SW", "HW", "MODEL"} or not re.fullmatch(r"[A-Za-z0-9_.+-]+", target):
+    raise ValueError("Invalid phase or target")
 log(f"Selected target='{target}', phase='{active_phase}' for run_id='{run_id}'")
 
 PHASE_ROLES = {
@@ -64,6 +68,7 @@ schema = ctx["expected_output_schema"]
 prompt = (
     f"You are the {PHASE_ROLES[active_phase]} in DiffPerf-Workflow.\n"
     f"Target: `{target}` in run `{run_id}` (Phase: `{active_phase}`).\n"
+    f"Use only {scratch} for local temporary files. Retain completed evidence via diffperf cleanup before closing the round.\n"
     f"Repositories available for read-only inspection:\n"
     f"- LLMCompass (Oracle Provider): {LLMCOMPASS_ROOT}\n"
     f"- XSAI / llama.cpp (Actual Provider): {XSAI_ROOT}\n\n"
@@ -93,6 +98,8 @@ result = await agent(
 )
 
 res_path = os.path.join(active_dir, f"phase_{active_phase}_{target}_result.json")
+if os.path.realpath(res_path) != res_path:
+    raise ValueError("Linked result path")
 with open(res_path, "w", encoding="utf-8") as f:
     json.dump(result, f, indent=2, ensure_ascii=False)
 
@@ -104,7 +111,7 @@ log(out.strip())
 phase("Generate Concise Report")
 rep_out = run_cli("report", "--run-id", run_id)
 log(rep_out.strip())
-if active_phase == "HW" and result["status"] == "DONE":
-    phase("Remove temporary trace data after reporting")
+if result["status"] == "DONE":
+    phase("Verify evidence and clear the iteration workspace")
     log(run_cli("cleanup", "--run-id", run_id, "--iteration", os.path.basename(active_dir), "--apply").strip())
 print(json.dumps({"run_id": run_id, "target": target, "phase": active_phase, "result": result}, indent=2, ensure_ascii=False))

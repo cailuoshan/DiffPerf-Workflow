@@ -28,7 +28,7 @@ All gaps are strictly conserved across four attribution buckets (`MODEL_ALIGNMEN
 - **S2 · E2E Impact Ranking (`rank`)**: Computes both serial headroom and 2-stream (`matrix` + `vector`) asynchronous DAG What-If makespan reduction, aggregating shared kernel families to prevent double-counting.
 - **S3-SW · Software Analysis & Optimization**: Verifies execution path/flags/tiling, collects sub-stage profiles on demand (`ProbeRequest`), runs atomic `sw_opt` iterations, and calibrates unavoidable ISA/format costs (`model_sw_align`).
 - **S3-HW · Causal Hardware Analysis (`HW/analyze` A1–A5) & Optimization (`HW/optimization` O1–O5)**:
-  - **Fixed-Architecture Rule**: Core count, PE geometry, cache capacity, bank counts, bus widths, and peak BW are fixed design inputs. Resource resizing, architecture sweeps, and standalone capacity/peak-BW microbenchmarks are excluded.
+  - **Fixed-Architecture Rule**: Freeze cores, clocks, issue width, register counts, matrix and vector compute capacity, every cache size and geometry, bank counts, interface widths and peak bandwidth. Queue and buffer depths (including ROB and MSHRs) and port counts may increase or decrease within those limits. Verify aggregate peak bandwidth when changing ports. Manual and automatic approval follow [HW_FLOW §0.1](HW_FLOW.md). Architecture sweeps and standalone capacity/peak-BW microbenchmarks remain excluded.
   - **`HW/analyze` (A1–A5)**: Aligns $G_E$ and $G_A$ via `work_key` and transaction lifecycle/resource IDs (`FID`/`RID`) using `hw-graph-diff`, runs confluence latest-permission timing (preserving joint controlling predecessors and split/merge/replay work conservation), executes the A4 decision tree (predecessor switches vs. originating $\Delta\delta > 0$ vs. pass-through $\Delta\delta = 0$ vs. slack-absorbed $\Delta\delta < 0$), reconciles dependency-split time-proportional cycle attribution, checks closed-loop replay (`hw-replay`), and records an A5 diagnosis (`NEED_DATA` / `CONSTRAINT_BOUND` / `LOCALIZED` / `OPPORTUNITY_CONFIRMED`) via `hw-diagnose`.
   - **`HW/optimization` (O1–O5)**: Only unlocked after an `OPPORTUNITY_CONFIRMED` bottleneck report (`bottleneck_id`) AND `REVIEWABLE` paired candidate evidence (`hw-evidence`: 4-level nested joint cycles `demand >= blocked >= actionable >= exposed` + closed-loop `what_if` meeting `--hw-min-gain-pct`) plus human `--approve-hw`. Implementations run on a probe-free RTL baseline with clean-binary triple acceptance (functional pass + target cycles strictly decrease + E2E gain $\ge$ threshold). On failure (O5), intermediate metrics guide returning to O1 or revisiting A5 (`--back-to-analyze`).
 - **S4 · Unified Iterative Ledger & Report (`iterate` / `report`)**: Zero-duplication `runs/<run_id>/iterations/iter_NNN_<tag>/` layout with cross-iteration diffs, `0.1 Optimization Impact`, dual-graph diagnosis summaries, and `OPEN` probe tracking.
@@ -122,12 +122,30 @@ python3 -m diffperf report --run-id <run_id>
 
 ### 4. S4–S5: In-Place Iteration & Automated SW ↔ HW Co-Design Loop
 
+Follow the [required workspace and cleanup procedure](SKILL.md#trace-cleanup).
+Each run owns its iteration evidence, accepted results and temporary work.
+Request the current scratch path with `python3 -B -m diffperf workspace --run-id "$RUN"`.
+Before loop initialization, prepare temporary worktrees from pinned local commits and bind
+the executor configuration to the returned paths. Use the existing source path when both
+phases share a repository. Populate required hardware submodules and verify the baseline RTL.
+Restore an archived run using `workspace --run-id "$RUN" --restore`.
+
+```bash
+SW_REPO=$(python3 -B -m diffperf workspace --run-id "$RUN" --checkout blas "$BLAS_INPUT" "$SW_REV")
+HW_REPO=$(python3 -B -m diffperf workspace --run-id "$RUN" --checkout XSAI "$RTL_INPUT" "$HW_REV")
+```
+
+At the end of the session, run `python3 -B -m diffperf cleanup --run-id "$RUN" --final --apply`
+and require `python3 -B -m diffperf cleanup --run-id "$RUN" --check` to exit successfully.
+
 ```bash
 # Advance an existing run in-place (auto-renders `0.1 Optimization Impact`)
 python3 -m diffperf iterate \
   --run-id <run_id> --log <new_xsai.log> --kind sw_opt --tag <tag> \
   --note "<summary>" --applied "<prior recommendation>" --focus-target <target_id>
 
+# Generate and verify baseline RTL first. loop init pins architecture.lock.json.
+# Non-XSAI HW executors must declare architecture or architecture_files in config.
 # Initialize & preflight automated co-design loop
 python3 -m diffperf loop init \
   --run-id <run_id> \

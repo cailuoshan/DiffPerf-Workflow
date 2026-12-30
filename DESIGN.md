@@ -102,7 +102,7 @@ flowchart TD
 
 ### S3-HW · 硬件性能分析与优化
 
-> **固定架构铁律**：核数、PE 规模、缓存容量、Bank 数、接口位宽与峰值带宽为固定设计输入，以构建记录为准。禁止资源扩容、架构扫参、独立容量/峰值带宽微基准；允许在目标负载窗口下采集 L3 CHI / DRAM 有效带宽并结合需求与排队归因，禁止用实测吞吐覆盖模型峰值。
+> **固定架构铁律**：核数、时钟、发射宽度、寄存器数量、矩阵与向量算力、各级缓存容量和组织、bank 数、接口位宽及峰值带宽全程冻结。允许增减队列与缓冲深度（含 ROB、MSHR、写缓冲）及端口数量，前提是各项冻结上限保持不变。按 [HW_FLOW §0.1](HW_FLOW.md) 比对基线锁与生成资源，人工与自动审批均不能豁免。禁止架构扫参和独立容量或峰值带宽微基准。可在目标负载窗口测量 L3 CHI / DRAM 有效带宽并结合需求与排队归因，禁止用实测吞吐覆盖模型峰值。
 
 S3-HW 明确拆分为**诊断（`HW/analyze`）**与**优化（`HW/optimization`）**两段——**未通过诊断确证可避免瓶颈，绝不推导或实施 RTL 改动**。完整建图规范与算法见 [`HW_FLOW.md`](HW_FLOW.md)。
 
@@ -143,7 +143,10 @@ flowchart LR
 
 ### S4 · 统一迭代账本与 S5 · 循环编排
 
-- **S4（零冗余目录）**：`runs/<run_id>/` 根目录保存跨轮状态（`case_meta.json`、`ledger.json`、`loop_state.json`、`probes/`、`report.md`）；单轮快照、日志、证据与前后差异隔离存放于 `iterations/iter_NNN_<tag>/`。`report.md` 的 `0.1 Optimization Impact` 并列展示目标算子、其余算子与 E2E 变化。
+- **S4（零冗余目录）**：`runs/<run_id>/` 根目录保存跨轮状态（`case_meta.json`、`ledger.json`、`loop_state.json`、`architecture.lock.json`、`report.md`）；单轮快照、日志、证据与前后差异隔离存放于 `iterations/iter_NNN_<tag>/`。`report.md` 的 `0.1 Optimization Impact` 并列展示目标算子、其余算子与 E2E 变化。
+- **本地输出与清理门禁** 每个 run 只允许 `iterations/`、`accepted/`、`tmp/` 三类子目录。每轮的探针请求、结果、候选补丁和验证证据归属对应的 iteration。最终成果归入 accepted。配置、状态与汇总文件放在根目录。控制逻辑统一实现于工作流代码中。禁止在 runs 下另外创建临时目录。
+- **回收顺序** 执行器仅使用已分配的临时目录。先写入决策并核对永久证据，再回收整轮临时目录。跨轮复用需登记原因和最后使用轮号。任务退出前验证可恢复的提交历史，回收干净工作树并执行 `cleanup --check`。任何残留、越界路径、未归档工作或校验失败都阻止宣告完成。具体命令见 [SKILL.md](SKILL.md#trace-cleanup)。
+
 - **S5（两级退出与全局停机）**：
   - **阶段切换**：单阶段达 `--phase-max-trials` / `--phase-max-hours` / `--max-no-gain-streak` 后复核切换；
   - **目标退出**：目标差距 `< --gap-pct`、完整一轮 SW+HW 零进展、确认 `CONSTRAINT_BOUND`，或每满 `--rerank-every-rounds`（默认 2 轮）触发全局重排；

@@ -29,7 +29,7 @@ HW_ANALYZE_STEPS = (
 )
 
 HW_OPT_STEPS = (
-    "O1 (Derive Candidates): from an OPPORTUNITY_CONFIRMED bottleneck report, compare fixed-resource RTL alternatives specifying expected intermediate metrics and side effects.",
+    "O1 (Derive Candidates): from an OPPORTUNITY_CONFIRMED bottleneck report, compare RTL alternatives within the frozen limits specifying expected intermediate metrics and side effects.",
     "O2 (Closed-Loop Forecast & Approval Gate): verify 4-level joint events (demand >= blocked >= actionable >= exposed) via `hw-evidence` and closed-loop `hw-replay` / `what_if`; require both `e2e_ceiling_pct` and `predicted_pct >= hw_min_gain_pct` plus human `--approve-hw` unless initialized with `--no-hw-approval` (same evidence checks, default threshold 0.5%).",
     "O3 (Probe-Free Implementation & Local Pre-Verification): return to probe-free RTL baseline, audit shared-module side effects (e.g., ExeUnit/Mcfg, flush priority), and pass Verilator unit boundary + full-unit smoke tests before Z1.",
     "O4 (Probe-Free Paired Triple Acceptance): verify on an uninstrumented binary that functional checks pass, target cycles strictly decrease, and E2E gain meets `hw_min_gain_pct`; archive predicted_saving, measured_saving, and prediction_error.",
@@ -37,8 +37,14 @@ HW_OPT_STEPS = (
 )
 
 FIXED_ARCHITECTURE = (
-    "Fixed-Architecture Rule: treat core count, PE geometry, cache capacity, bank count, bus widths, and peak BW as fixed build inputs (align Oracle via `model_hw_align` with zero measured speedup). "
-    "Exclude capacity/peak-BW microbenchmarks and architecture sweeps."
+    "Mandatory architecture freeze from the approved baseline across SW, HW, probes and automatic approval. "
+    "Freeze core count and clock, matrix PE geometry and peak operations per cycle by dtype, vector VLEN, lanes, "
+    "FU counts and peak throughput, all cache levels (capacity, sets, ways, banks, line size), registers, "
+    "issue width, bank counts, interface widths and peak bandwidth. Queue and buffer depths (including "
+    "ROB, MSHRs and write buffers) and port counts may increase or decrease. Record before/after values "
+    "and verify unchanged aggregate peak bandwidth. Check architecture.lock.json and generated resources. Reject drift "
+    "before testing. Do not use standalone capacity or peak-BW benchmarks or architecture sweeps. "
+    "Only model_hw_align may correct Oracle assumptions with zero measured speedup."
 )
 
 WORKLOAD_BANDWIDTH = (
@@ -73,6 +79,7 @@ STAGE_GUIDES: Dict[str, Dict[str, Any]] = {
         "primary_provider": "XSAI",
         "allowed_actions": ["probe_sw", "sw_opt", "model_sw_align"],
         "checklist": [
+            FIXED_ARCHITECTURE,
             "Verify execution path: record exact binary, flags, tiling, layout, and loop structure (input to G_E).",
             "Sub-stage profile gate: if node cycles cannot separate quant/pack/compute/epilogue, issue ProbeRequest (XSAI).",
             "Software optimization (`sw_opt`): check dispatch flags, tiling/reuse vs best_mapping, RVV vectorization, redundant packing/quantization.",

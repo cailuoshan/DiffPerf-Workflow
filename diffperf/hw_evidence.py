@@ -295,7 +295,7 @@ def analyze(iter_dir: Any, target: str, packet: Dict[str, Any]) -> Dict[str, Any
     scenario = model.get("what_if")
     if scenario is not None:
         _req_strings(scenario, ("change", "method", "control", "uncertainty"))
-        _require(scenario.get("fixed_resources") is True, "Architecture changes excluded")
+        _require(scenario.get("fixed_resources") is True, "Frozen architecture limits must remain unchanged")
         base = _req_int(scenario, "baseline_e2e", 1)
         cand = _req_int(scenario, "candidate_e2e", 1)
         gain = base - cand

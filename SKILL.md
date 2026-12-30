@@ -20,7 +20,7 @@ Use the standard commands and configuration in `executors/` for all runs. Extend
 2. **S3 Alternating SW ↔ HW Co-Design Loop**:
    - **SW Phase**: verify execution path, collect sub-stage profiles if missing, run atomic `sw_opt` and `model_sw_align`.
    - **HW Phase (`HW/analyze` A1–A5 → `HW/optimization` O1–O5)**:
-     - **Fixed-Architecture Rule**: Keep core count, PE geometry, cache capacity, bank counts, bus widths, and peak BW fixed; align Oracle via `model_hw_align` (zero measured speedup). Exclude capacity/peak-BW microbenchmarks and architecture sweeps.
+     - **Mandatory architecture freeze**. Follow HW_FLOW §0.1 before every SW or HW experiment, including automatic approval, probes and custom controllers. Freeze cache capacities and geometry at every level, all bank counts, interface widths, peak bandwidth, matrix and vector compute capacity, clocks, cores, issue width and register counts. Hardware candidates may increase or decrease queue and buffer depths (including ROB, MSHRs and write buffers) and port counts. Verify that these changes preserve every frozen limit, including aggregate peak bandwidth. Register the verified build with `loop init`. Compare source and generated hardware against `architecture.lock.json` before testing. Stop on drift or missing evidence. Never refresh the lock to make a candidate pass. Correct Oracle assumptions via `model_hw_align` with zero measured speedup.
      - **`HW/analyze` (A1–A5)**: First compare stage gaps across the entire target and justify which gap affects completion. Use L0 whole-target timing, then L1 component events (RVV: `python3 -m diffperf.vector_trace`). For unresolved A5 alternatives, add short-window L2 probes on an isolated build and attach results as described in HW_FLOW.md. Build paired Expected Graph $G_E$ and Actual Graph $G_A$ with transaction lifecycle/resource IDs (`FID`/`RID`) and time-proportional cycle attribution, run `hw-graph-diff` and `hw-replay`, and record an A5 diagnosis (`NEED_DATA` / `CONSTRAINT_BOUND` / `LOCALIZED` / `OPPORTUNITY_CONFIRMED`) via `hw-diagnose`.
      - **`HW/optimization` (O1–O5)**: Only enter after an `OPPORTUNITY_CONFIRMED` bottleneck report (`bottleneck_id`) AND `REVIEWABLE` paired candidate evidence (`evidence_id`, meeting `hw_min_gain_pct`) plus human `--approve-hw` unless initialized with `--no-hw-approval` (same evidence checks, default threshold 0.5%). Implement on a probe-free RTL baseline, pass Verilator unit + full-unit smoke tests, and pass clean-binary triple acceptance. On failure (O5), either refine the candidate (O1) or return to A5 (`loop next-phase --back-to-analyze`).
    - **Two-Level Exit Conditions**:
@@ -31,17 +31,32 @@ Use the standard commands and configuration in `executors/` for all runs. Extend
 
 ## Unified Iterative Layout
 
+Every controller, manual experiment, executor and automatic approval uses one run root.
+Use `python3 -B -m diffperf workspace --run-id "$RUN"` to allocate this iteration's working directory.
+Apply [the cleanup gate](#trace-cleanup) before starting another round and before reporting completion.
+
 ```text
 runs/<run_id>/
-├── case_meta.json                      # current_iter + iteration timeline
-├── ledger.json                         # cross-iteration attribution ledger (MODEL/SW/HW)
-├── loop_state.json                     # SW <-> HW co-design loop state & trials
-├── report.md                           # concise unified report
-├── probes/                             # cross-iteration ProbeRequest / ProbeResult
-└── iterations/
-    ├── iter_001_baseline/              # raw/, snapshot/ranking.json, hw_diagnosis/, hw_evidence/, iter_report.md
-    └── iter_002_<tag>/                 # + diff_from_prev.json
+├── case_meta.json, ledger.json, loop_state.json, architecture.lock.json
+├── report.md, cleanup.jsonl              # summaries and removal records
+├── iterations/iter_NNN_<tag>/            # reports, decisions, snapshots, samples
+│   ├── probes/                           # request and result under original owner
+│   ├── hw_diagnosis/, hw_evidence/
+│   └── trial_NNN_<tag>/                  # patch, verified measurements and decision
+├── accepted/                             # final image, commit history and checksums
+└── tmp/                                  # temporary, empty or absent at completion
+    ├── source/                           # registered Git worktrees for this session
+    ├── iter_NNN_<tag>/                   # manual scratch and trace analysis
+    └── trial_NNN_<tag>/                  # executor builds and isolated staging
 ```
+
+Never create sibling workspaces, hidden campaign directories or run-specific automation under `control/`.
+Put reusable logic in diffperf or executors. Keep all local generated artifacts inside the run.
+Existing input repositories, tool installations and the remote board service have separate lifetimes.
+Use temporary worktrees before editing, pin each revision, and set the executor's source paths
+to those returned by `workspace --checkout NAME LOCAL_REPOSITORY REVISION`.
+Use `workspace --restore` for an archived run. Verify the locked inputs and regenerate the RTL
+before measuring. Never replace the frozen architecture with a candidate.
 
 ## XSAI AME Software Optimization Guardrails (Mandatory)
 
@@ -88,16 +103,41 @@ python3 -m diffperf loop switch-target --run-id <run_id>
 
 ## Trace cleanup
 
-1. Store captures under the owning iteration or trial in `trace/` or `raw/`. Before cleanup, save the decision, patches, logs, summaries, representative samples and replay evidence. Link reports to those files.
-2. For shared, unfinished or failed analysis, place `.keep-trace` in the capture directory before automatic cleanup. Remove it only after the last reader finishes. Cleanup defers while any target is blocked or waiting to resume.
-3. The HW workflow cleans up after a successful DONE report. The loop cleans measured trials after acceptance or rejection, and `iterate` closes the previous iteration. Before exiting a manual or final round, check `trace-cleanup.jsonl` and clear any remaining temporary captures. Use `--trial "$TRIAL"` in place of `--iteration "$ITER"` for a measured trial.
+1. Send all temporary local outputs to the assigned workspace. This includes raw captures,
+   decode databases, generated RTL, replay buffers, objects, CMake files, caches, temporary firmware
+   and simulation copies. Use the executor work_dir for every plugin. The XSAI generator may
+   build inside its registered temporary source tree. The loop collects its build and out directories
+   after verification. Never write through a link or share output directories across runs.
+2. Keep decisions, patches, input versions, configuration, logs, pairing, no-drop checks,
+   representative samples and replay evidence under the owning iteration. Link them from the report.
+   The loop archives completed trials, including verification failures, before cleanup. An interrupted
+   job with no decision remains pending. Inspect it before continuing. Never delete unverified work.
+3. For manual analysis, close the workspace with the evidence paths **relative to that workspace**.
+   Include the sample, pairing and verification records used for each capture. The command hashes raw
+   captures and verifies archived evidence before it removes the entire temporary directory.
+   A full decode after removal requires a new capture. To share a sealed read-only capture, add
+   `--retain-through N --reason "last dependent analysis"`. Advancing past N retires the workspace.
+   A .keep-trace marker or an open request in the same workspace prevents deletion. Resolve the
+   dependency first. Unrelated ledger entries do not veto cleanup.
+4. At every exit, including time and budget stops, run the finalizer and require the read-only check
+   to succeed. The loop invokes finalization on terminal steps. Manual and scheduled drivers must
+   also finalize when stopping between steps. Save the cleanup record. Any failed check blocks
+   completion. Preserve dirty sources and incomplete evidence for recovery.
 
 ```bash
-python3 -m diffperf cleanup --run-id "$RUN" --iteration "$ITER"
-python3 -m diffperf cleanup --run-id "$RUN" --iteration "$ITER" --apply
+W=$(python3 -B -m diffperf workspace --run-id "$RUN")
+# Write the temporary data and selected proof files into "$W", then render the report.
+python3 -B -m diffperf report --run-id "$RUN"
+python3 -B -m diffperf cleanup --run-id "$RUN" --apply \
+  --decision "LOCALIZED" --evidence samples.npz pair.json check.log diagnosis.json
+python3 -B -m diffperf cleanup --run-id "$RUN" --final --apply
+python3 -B -m diffperf cleanup --run-id "$RUN" --check
 ```
 
-The first command previews the files. The second removes raw traces and decoded intermediates listed in [cleanup.py](diffperf/cleanup.py). Repeating a full trace analysis requires a new capture.
+Only registered paths under `tmp/` can be removed. The check rejects misplaced output,
+unrecognized top-level directories, links, invalid accepted checksums and remaining workspaces.
+The finalizer verifies recoverable Git history before releasing clean worktrees. Never delete
+an entire run or change an architecture lock to pass cleanup.
 
 ## Automated Multi-Agent Orchestration
 
